@@ -337,6 +337,7 @@ impl PreparedNode {
                     batch_size: config.sync.batch_size,
                     writer_cache_mib: config.sync.writer_cache_mib,
                     enhance_concurrency: config.sync.enhance_concurrency,
+                    enhance_pass_budget: config.sync.enhance_pass_budget,
                     reconnect_base: Duration::from_secs(config.backend.reconnect_base_secs),
                     reconnect_max: Duration::from_secs(config.backend.reconnect_max_secs),
                     age_identity: config.keys.age_identity.clone(),
@@ -560,6 +561,7 @@ async fn spawn_fleet(
             batch_size: config.sync.batch_size,
             writer_cache_mib: config.sync.writer_cache_mib,
             enhance_concurrency: config.sync.enhance_concurrency,
+            enhance_pass_budget: config.sync.enhance_pass_budget,
             reconnect_base: Duration::from_secs(config.backend.reconnect_base_secs),
             reconnect_max: Duration::from_secs(config.backend.reconnect_max_secs),
             confirmations_policy,
@@ -595,6 +597,7 @@ async fn spawn_fleet(
             batch_size: config.sync.batch_size,
             writer_cache_mib: config.sync.writer_cache_mib,
             enhance_concurrency: config.sync.enhance_concurrency,
+            enhance_pass_budget: config.sync.enhance_pass_budget,
             reconnect_base: Duration::from_secs(config.backend.reconnect_base_secs),
             reconnect_max: Duration::from_secs(config.backend.reconnect_max_secs),
             age_identity: None,
@@ -1167,6 +1170,9 @@ pub(crate) mod testutil {
                 batch_size: crate::config::DEFAULT_BATCH_SIZE,
                 writer_cache_mib: crate::config::DEFAULT_WRITER_CACHE_MIB,
                 enhance_concurrency: crate::config::DEFAULT_ENHANCE_CONCURRENCY,
+                enhance_pass_budget: std::time::Duration::from_secs(
+                    crate::config::DEFAULT_ENHANCE_PASS_BUDGET_SECS,
+                ),
             },
             #[cfg(feature = "zcash")]
             spend: crate::config::SpendConfig::default(),

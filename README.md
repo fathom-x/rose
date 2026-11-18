@@ -55,6 +55,9 @@ rose --datadir ./data --testnet getblockchaininfo
 
 The default build serves Bitcoin wallets; `--features zcash` adds the Zcash engine (from 0.11.0
 with NU7 scheduled on mainnet, so run it, and a node that follows NU7, before block 3,543,405).
+From zakura 1.8.8 Sprout verification is an opt-in build feature that the default build and
+image leave out; a node that has to verify pre-NU7 history (testnet synced from genesis, for
+one) is built with `--features sprout`.
 The Docker images (`ghcr.io/fathom-x/rose`), the release tarballs and the `.deb` ship both
 binaries with both engines; the image's entrypoint is `rosed` (`docker run --entrypoint rose ... init` for the
 command line). `rose example-config` prints the annotated configuration reference.

@@ -5,6 +5,115 @@ All notable changes to rose (`zecd` before 0.10.0) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com), and this
 project adheres to [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Compatibility
+
+- **Wallet crates `zakura-client-backend`/`zakura-client-sqlite` `0.1.0-rc9.3` -> `0.1.0-rc9.8`,
+  and the Zakura Common crypto family `4.0` -> `5.4`.** rc9.7 is the first wallet release on
+  the 5.x family and requires `^5.4.0`, so the two move together; rc9.8 republishes it with a
+  dependency that compiles from crates.io. Common 5.0-5.4 change no
+  consensus rule, address or key encoding, and rose's RPC behaviour is unchanged; the family
+  brings speedups (transaction parsing, Orchard signing and nullifier derivation) and wipes
+  viewing-key secrets on drop. `zcash_script` is now Zakura's fork (`zakura-zcash-script`) and
+  `zcash_encoding` moves to 0.5.
+- **Five one-way wallet migrations.** rc9.6 adds `one_time_pir` and `one_time_reset` (for the
+  one-time-key recovery tables rose does not use) and rc9.7 adds three indexes
+  (`transactions_mined_height_index`, `transparent_spend_map_prevout_index`,
+  `addresses_account_scope_child_index`). A data directory opened once by this release does
+  not open under 0.9.0 or 0.10.0 again (measured for rc9.6: `failed to start wallet: An error
+  occurred while interacting with the adapter`, then `no usable wallets`). Keep a copy of the
+  wallet directory before upgrading an instance you may want to roll back. Otherwise an
+  existing wallet opens as before: on a 119,000-transaction testnet wallet the rc9.6
+  migrations ran in under a second and balance, `listtransactions`, `listsinceblock`,
+  `gettransaction` and `listunspent` answered unchanged.
+
+### Changed
+
+- **Pre-exposing a transparent window takes one wallet call per chunk.** `[pools]
+  transparent_initial_scan = N` exposes the first `N` external transparent indices on restore
+  so the block scan's matcher covers every address an exchange ever handed out. Each index
+  used to be its own `get_address_for_index` call, and each call read the account, derived
+  its incoming viewing key and read the chain tip before deriving the address; the wallet
+  crates' new `get_addresses_for_index_range` (rc9.6) does those three once per chunk of
+  1,000. Measured on a fresh testnet wallet with `transparent_initial_scan = 100000`: 144 s
+  to 25 s end to end. Chunking, progress logging, the resume cursor and RPC responsiveness
+  between chunks are unchanged.
+- **Reorg recovery for a young wallet.** The wallet crates since rc9.4 accept a rewind to the
+  birthday anchor (the tree state the wallet started scanning from, `birthday - 1`;
+  zakura-core/wallet-libraries#301). A reorg within the rewind margin of a wallet's whole scanned history
+  therefore rewinds to the anchor and rescans from the birthday on the first attempt, where
+  it used to need rose's shallow retry; a reorg right above the first scanned block, which
+  used to end in `unrecoverable reorg` and a halted sync, now recovers the same way. The
+  shallow retry stays for a request below the anchor, which is still refused, and the
+  `unrecoverable reorg` error stays for the refusals the per-pool tolerances can raise.
+- **Scanning skips accounts born after a range** (rc9.5): a fleet shard with a late birthday
+  no longer trial-decrypts the blocks before it when it shares a scan with older accounts.
+- **The regtest tier drives Zakura 1.8.8 and lightwalletd v0.6.1.** The pinned
+  `zakuracore/zakura` image moves from 1.7.0 to 1.8.8 (2026-11-14): P2P and mempool hardening,
+  speedups, no change to the JSON-RPC methods rose uses. Its default build leaves out Sprout
+  verification, which a regtest chain never needs; operators verifying pre-NU7 history with it
+  build `--features sprout` (README). lightwalletd moves from v0.6.0 to v0.6.1 (concurrency and
+  block-range limits, and a 60 s timeout on a stream the client stops reading, which rose's
+  block reader never trips). The harness talks to both over their RPC interfaces only, so
+  nothing else moves with the pins, and the operator minimum stays zakura 1.7.0, the first
+  release that schedules NU7 on mainnet.
+- **The drain parses and trial-decrypts a pass on the thread pool.** The fetch returns raw
+  bytes; parse and decrypt run on rayon with the viewing keys read once per pass, and only the
+  stores run on the writer, so the pass's write transaction no longer spans CPU work and a slow
+  transaction no longer stalls the other fetches of its pass. `GetStatus` requests are not parsed.
+  Throughput is unchanged while the wallet crates' store dominates; `decrypt_ms` on `/status`
+  reports the decrypt.
+- **The scan step is skipped between drain passes while the tip is unchanged.** Its
+  nothing-to-scan path still ran a scan-range query every iteration (73-198 ms a pass on a large
+  wallet); while the drain has work and the tip has not moved since the step last found nothing
+  it cannot find anything, so it is skipped until a tip refresh, a forced sync or a scan that did
+  work re-arms it.
+- **The transparent address searches are read only once the enhancement queue is empty.**
+  `transaction_data_requests` computes one row per unspent received transparent output on every
+  pass, and the drain services txid-shaped requests first, so while any enhancement is outstanding
+  the searches were computed only to be dropped at the pass boundary. They are read when a pass
+  can service them; status obligations do not hold them back.
+
+### Added
+
+- **`/status` breaks a drain pass down further.** `enhance_totals` gains `parse_ms` (the parse of
+  fetched transactions, previously billed to `upstream_ms`), `requests_db_ms` (of `requests_ms`, the
+  wallet read alone), `pass_tail_ms` (the pending-set filter, backlog summary and publish after a
+  pass's stores), `sync_step_ms` and `loop_other_ms` (the scan step, and the rebroadcast and
+  mempool upkeep, between passes). With cheap stores these fixed per-pass costs are most of a
+  drain; `per_request_ms` now includes the parse.
+- **`[sync] enhance_pass_budget_secs` (default 5) bounds a drain pass by time.** The daemon
+  sizes each enhancement pass from the previous one's measured cost per request so that a pass
+  runs for at most the budget: never fewer requests than `enhance_concurrency` (which stays the
+  number of fetches in flight against the upstream), never more than 1,024. This is the longest
+  an actor-routed RPC waits during a drain. A pass has a fixed cost however few requests it
+  services, so once the wallet crates' store is cheap a pass grows to hundreds of requests and
+  amortises it; while the store is expensive it stays at sixteen, as before. `/status` reports
+  the current size as `enhance_totals.pass_size`.
+
+### Fixed
+
+- **Cold sync and memo backfill no longer slow down with a wallet's history** (the two known
+  issues of 0.10.0). The wallet crates' rc9.7 (taken as rc9.8) carries the fixes rose reported
+  upstream:
+  - an index on `transactions.mined_height`, which storing every scanned block looks up, so the
+    per-block cost of a from-birthday sync no longer grows with the wallet;
+  - the fee search for a stored transaction's spenders now filters on that transaction, so a
+    store no longer re-reads and re-parses every fee-less transaction the wallet ever spent in;
+  - storing a received note reuses the address row the scan created instead of re-deriving its
+    unified address, and gap-limit regeneration probes the account's addresses through a new
+    index instead of rebuilding a view over every received note, skipping the derivation when
+    the gap is already stored;
+  - storing a transparent output looks up `transparent_spend_map` through a new prevout index.
+
+  On the reporter's testnet wallet (111,000 transactions to backfill) the per-transaction store
+  fell from about 380 ms to 3.5-9 ms with these fixes applied to the crates before their
+  release, and with the drain's pass sizing (`[sync] enhance_pass_budget_secs`) ramping to its
+  ceiling, the benchmark's 120,000-request queue (about 12 hours before) drained to zero inside
+  its ten-minute window. To be re-measured on the published crates. `fetch_memos = false`
+  and `readiness = "scanned"` stay available but are no longer needed as workarounds.
+
 ## [0.12.0] - 2026-11-17
 
 Custody controls for a Bitcoin wallet before it holds real funds: **per-credential RPC scopes**

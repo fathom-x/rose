@@ -4,9 +4,9 @@
 # release is not what a holder trusts: a deployment repository pins its hashes under its own
 # signature, and its holders require the commit it was built from to be signed by a key in
 # contrib/verify-commits/ (so only a release built from a signed commit can be pinned: after
-# merging a change, dispatch this on a signed commit). Runs on every push, to any branch, that
-# changes the crate, the lockfile, the build script or this file, so a change is built before
-# its pull request is reviewed, and on dispatch.
+# merging a change, dispatch this on a signed commit). Runs on a push to the integration
+# branch (`dev`, or `public/dev` where that branch is staged) that changes the crate, the
+# lockfile, the build script or this file, and on dispatch; a work branch publishes no release.
 #
 #   linux-amd64   contrib/holder-tools/build.sh: a clean export of the tree in the pinned
 #                 rust:alpine image Dockerfile.arm64 uses, static musl, reproducible (a
@@ -20,6 +20,9 @@ name: holder-tools
 
 on:
   push:
+    branches:
+      - dev
+      - public/dev
     paths:
       - rose-petal/**
       - Cargo.lock

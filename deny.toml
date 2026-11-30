@@ -44,12 +44,19 @@ yanked = "deny"
 # holder-tools release.
 # RUSTSEC-2021-0127: `serde_cbor` is unmaintained (informational). It is a dev-dependency of
 # `rose-petal` only (its test fixtures' hashing), and no shipped binary links it.
+# RUSTSEC-2026-0620: `curve25519-dalek`'s AVX-512 backend can return a wrong scalar
+# multiplication on an attacker-chosen point. On the 4.1 line that backend exists only when the
+# crate is compiled with a nightly toolchain; every build of this tree (the images, the release
+# tarballs, the holder tools) uses the pinned stable toolchain, so the backend is never compiled
+# in. No fixed 4.x release exists; drop the exception when `age`, `pgp` and `x25519-dalek` allow
+# a fixed version.
 ignore = [
     { id = "RUSTSEC-2026-0374", reason = "basic-toml unmaintained: compile-time i18n config parser behind age, no upgrade exists yet" },
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing leaks: reached only via age's P-256 recipients, which rose never uses; no age release on a fixed version yet" },
     { id = "RUSTSEC-2026-0459", reason = "SQLite WAL page-size disclosure: needs a crafted db + -wal pair, and rose opens only files it creates in its own datadir; fix blocked on zakura-client-sqlite" },
     { id = "RUSTSEC-2023-0071", reason = "rsa Marvin timing attack: only in rose-petal via pgp, holder-local private-key operations with no remote timing oracle; no pgp release on rsa 0.10 yet" },
     { id = "RUSTSEC-2021-0127", reason = "serde_cbor unmaintained: a rose-petal dev-dependency only, never shipped" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend: nightly-only on 4.1, never compiled by the pinned stable toolchain; no fixed 4.x release yet" },
 ]
 
 [licenses]

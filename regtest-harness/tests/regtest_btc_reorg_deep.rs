@@ -6,8 +6,9 @@
 //! 70-block replacement tail to a fresh coinbase address. The orphaned receive carries
 //! `nLockTime = 160`, so Core drops it from the mempool at the reorg (non-final at 139)
 //! rather than re-mining it in the first replacement block below the birthday; the wallet
-//! resubmits it once its tip passes 160 (Core's rule, the reorg suite pins the mechanics),
-//! and one more block confirms it above the birthday on the new chain.
+//! resubmits it once its tip passes 160 (the wallet runs with `rebroadcast_received = true`,
+//! since by default it leaves a received payment to its sender; the reorg suite pins the
+//! mechanics), and one more block confirms it above the birthday on the new chain.
 //!
 //! Over bitcoind the emitter finds no agreement point among the wallet's checkpoints and
 //! re-emits from the birthday on the new chain; BDK's local chain replaces the dead
@@ -126,7 +127,15 @@ async fn deep_reorg_flow(backend: BtcBackend, shape: Fork) {
     .expect("enable node logging");
     node.mine(201).await;
 
-    let mut rose = RoseBtc::prepare(dir.path().join("rosedata"), backend, &node, &["btc"]);
+    // The orphaned receive comes back only through the wallet's own rebroadcast, which
+    // leaves received payments to their sender unless asked otherwise.
+    let mut rose = RoseBtc::prepare_with(
+        dir.path().join("rosedata"),
+        backend,
+        &node,
+        &["btc"],
+        "rebroadcast_received = true\n",
+    );
     rose.init_ok("btc", &["--birthday", &birthday.to_string()]);
     rose.start().await;
     rose.wait_height(201).await;

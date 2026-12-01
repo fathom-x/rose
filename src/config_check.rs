@@ -517,6 +517,15 @@ fn check_backend(config: &AppConfig, findings: &mut Vec<Finding>) {
     // in the same words the daemon logs at every start of the wallet.
     #[cfg(feature = "bitcoin")]
     for (name, wallet) in &config.wallets {
+        if wallet.coin == crate::coin::Coin::Bitcoin && wallet.rebroadcast_received {
+            findings.push(Finding::warning(format!(
+                "[wallets.{name}] {}",
+                crate::btc::actor::REBROADCAST_RECEIVED_WARNING
+            )));
+        }
+    }
+    #[cfg(feature = "bitcoin")]
+    for (name, wallet) in &config.wallets {
         if wallet.coin != crate::coin::Coin::Bitcoin {
             continue;
         }
@@ -1713,6 +1722,39 @@ mod tests {
             dir.path(),
         ));
         assert!(about_feed(&off).is_empty(), "{off:?}");
+    }
+
+    /// `rebroadcast_received` is reported wherever it is set, naming the leak; unset (the
+    /// default) says nothing.
+    #[cfg(feature = "bitcoin")]
+    #[test]
+    fn rebroadcast_received_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let about = |findings: &[Finding]| -> Vec<String> {
+            warnings(findings)
+                .into_iter()
+                .filter(|w| w.contains("rebroadcast_received"))
+                .map(str::to_string)
+                .collect()
+        };
+        let config = |wallet_extra: &str| {
+            format!(
+                "network = \"test\"\ndatadir = {:?}\n\
+                 [wallets.btc]\ncoin = \"bitcoin\"\nserver = \"bitcoind\"\n{wallet_extra}",
+                dir.path()
+            )
+        };
+        let set = inspect(&resolve(
+            &config("rebroadcast_received = true\n"),
+            dir.path(),
+        ));
+        let found = about(&set);
+        assert_eq!(found.len(), 1, "{set:?}");
+        assert!(found[0].starts_with("[wallets.btc]"), "{found:?}");
+        assert!(found[0].contains("IP address"), "{found:?}");
+        assert!(errors(&set).is_empty(), "{set:?}");
+        let unset = inspect(&resolve(&config(""), dir.path()));
+        assert!(about(&unset).is_empty(), "{unset:?}");
     }
 
     /// A kyoto wallet that can spend but has no way to learn its own unconfirmed history

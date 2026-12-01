@@ -388,13 +388,18 @@ with its inputs still spent. Until something resubmits it, the funds are in limb
 The actor's `rebroadcast_pass` is that something. It runs after every sync pass that reaches
 a tip the wallet has not rebroadcast at yet - once per new block and once per reconnect,
 never on a timer (a peer keeps a rejected txid in its recent-rejects filter until the next
-block, so a faster cadence would only spin) - and resubmits every canonical unconfirmed
-wallet transaction, parents first. **Received payments included**, as Bitcoin Core's
-`ResubmitWalletTransactions` does: a signed transaction that was broadcast is public data
-anyone may relay, the sender has no veto short of double-spending it (which makes the
-resubmission fail), and a recipient whose sender's wallet never rebroadcasts would
-otherwise wait on them indefinitely. This is a deliberate divergence from the Zcash
-rebroadcast loop, which retransmits only transactions spending the wallet's own notes.
+block, so a faster cadence would only spin) - and resubmits the canonical unconfirmed
+transactions the wallet funded, parents first, together with any unconfirmed transaction
+one of them spends from (`rebroadcast_set`). **A payment the wallet only received is not
+resubmitted** by default, which is where it departs from Bitcoin Core's
+`ResubmitWalletTransactions`: re-announcing a payment a stranger chose is an origin leak.
+The attacker pays an address a low-fee transaction that falls out of mempools, then watches
+which node announces it again, and so links the address to the IP address of the node
+relaying for the wallet (a watch-only wallet leaks the same way). The sender can retransmit
+its own payment, and the operator can push one with `sendrawtransaction`. `[wallets.<name>]
+rebroadcast_received = true` restores Core's rule for a wallet behind a private node, and
+is warned about at every start and by `config check`. This matches the Zcash rebroadcast
+loop, which retransmits only transactions spending the wallet's own notes.
 
 The two backends differ here as they do elsewhere:
 

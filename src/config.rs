@@ -618,6 +618,15 @@ pub struct WalletEntry {
     /// (`BtcActor::send_gate`). `true` accepts that risk and spends at once. Inert over
     /// bitcoind, whose mempool pass is the view; carried at `false` on a Zcash wallet.
     pub allow_sends_without_mempool_view: bool,
+    /// Rebroadcast unconfirmed payments this wallet only received
+    /// (`[wallets.<name>] rebroadcast_received`, Bitcoin wallets only; default `false`).
+    /// Off, the rebroadcast pass resubmits only transactions the wallet funded, plus any
+    /// unconfirmed transaction one of them spends from: a received payment is its sender's
+    /// to retransmit, and re-announcing one a stranger chose links the wallet's addresses
+    /// to its upstream's IP address. `true` restores Bitcoin Core's rule of resubmitting
+    /// every unconfirmed wallet transaction. Carried at `false` on a Zcash wallet, whose
+    /// rebroadcast covers its own spends only.
+    pub rebroadcast_received: bool,
     /// This wallet's spending policy (`[wallets.<name>.spend_policy]`, Bitcoin wallets
     /// only for now): the recipients it may pay and how much it may move. Default (every
     /// field `None`) is no policy, today's behaviour. See [`SpendPolicyConfig`].
@@ -2084,6 +2093,8 @@ struct WalletFile {
     /// Let a kyoto wallet spend before it has a mempool view of its own unconfirmed
     /// history. Bitcoin wallets only.
     allow_sends_without_mempool_view: Option<bool>,
+    /// Rebroadcast unconfirmed payments the wallet only received. Bitcoin wallets only.
+    rebroadcast_received: Option<bool>,
     /// The wallet's spending policy (`[wallets.<name>.spend_policy]`). Bitcoin wallets
     /// only for now. Config file only: no environment variable reaches it.
     spend_policy: Option<SpendPolicyFile>,
@@ -3045,6 +3056,12 @@ impl AppConfig {
                      mempool view of its own unconfirmed history)"
                 );
             }
+            if is_zcash && w.rebroadcast_received.is_some() {
+                anyhow::bail!(
+                    "[wallets.{name}] rebroadcast_received does not apply to a zcash wallet (a \
+                     Zcash wallet rebroadcasts only the transactions that spend its own funds)"
+                );
+            }
             let dir = w.dir.clone().unwrap_or_else(|| wallet_dir(&datadir, name));
             let backend_override = resolve_wallet_backend(name, w)?;
             #[cfg(feature = "bitcoin")]
@@ -3115,6 +3132,7 @@ impl AppConfig {
                     allow_sends_without_mempool_view: w
                         .allow_sends_without_mempool_view
                         .unwrap_or(false),
+                    rebroadcast_received: w.rebroadcast_received.unwrap_or(false),
                     spend_policy,
                 },
             );
@@ -3149,6 +3167,7 @@ impl AppConfig {
                 lookahead: DEFAULT_LOOKAHEAD,
                 initial_scan: 0,
                 allow_sends_without_mempool_view: false,
+                rebroadcast_received: false,
                 spend_policy: SpendPolicyConfig::default(),
             });
 
@@ -6073,6 +6092,41 @@ mod tests {
             err.contains(
                 "[wallets.zec] allow_sends_without_mempool_view does not apply to a zcash wallet"
             ),
+            "{err}"
+        );
+    }
+
+    /// `rebroadcast_received`: off by default, taken as given on a Bitcoin wallet, and
+    /// refused on a Zcash wallet, whose rebroadcast never covered received payments.
+    #[cfg(feature = "zcash")]
+    #[test]
+    #[cfg(all(feature = "cli", feature = "bitcoin"))]
+    fn rebroadcast_received_is_a_bitcoin_wallet_knob() {
+        use clap::Parser as _;
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("rose.toml");
+        let resolve = |body: &str| {
+            std::fs::write(&conf, body).unwrap();
+            let cli = Cli::parse_from(["rose", "--conf", conf.to_str().unwrap()]);
+            AppConfig::resolve(&cli)
+        };
+        let cfg =
+            resolve("network = \"test\"\ndatadir = \"/d\"\n[wallets.btc]\ncoin = \"bitcoin\"\n")
+                .unwrap();
+        assert!(!cfg.wallets["btc"].rebroadcast_received);
+        let cfg = resolve(
+            "network = \"test\"\ndatadir = \"/d\"\n[wallets.btc]\ncoin = \"bitcoin\"\n\
+             rebroadcast_received = true\n",
+        )
+        .unwrap();
+        assert!(cfg.wallets["btc"].rebroadcast_received);
+        let err = resolve(
+            "network = \"test\"\ndatadir = \"/d\"\n[wallets.zec]\nrebroadcast_received = true\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("[wallets.zec] rebroadcast_received does not apply to a zcash wallet"),
             "{err}"
         );
     }

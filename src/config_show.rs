@@ -487,6 +487,9 @@ pub fn render(config: &AppConfig) -> String {
                 "allow_sends_without_mempool_view",
                 w.allow_sends_without_mempool_view,
             );
+            // Always rendered: whether the wallet re-announces payments strangers chose is
+            // a privacy setting a reader should see without knowing the default.
+            kv(&mut s, "rebroadcast_received", w.rebroadcast_received);
             if let Some(server) = &w.backend.server {
                 match crate::btc::chain::resolve_for_wallet(config, w) {
                     Ok(resolved) => {

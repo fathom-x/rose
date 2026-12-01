@@ -17,12 +17,14 @@
 //!
 //! A **rebroadcast pass** ([`BtcActor::rebroadcast_pass`]) follows every sync pass that
 //! reaches a tip the wallet has not rebroadcast at yet - so once per new block, and once
-//! after every reconnect, never on a timer. It resubmits every unconfirmed wallet transaction,
-//! sends and receives alike, as Bitcoin Core's wallet does (a transaction the network dropped
-//! stays unconfirmed in the wallet - a send with its inputs still spent - and nothing else
-//! would bring the network back in line: a reorg makes an anti-fee-sniping locktime non-final
-//! and Core drops the transaction rather than hold it), skipping the ones bitcoind's mempool
-//! already holds and classifying its verdicts
+//! after every reconnect, never on a timer. It resubmits the unconfirmed transactions the
+//! wallet funded (a transaction the network dropped stays unconfirmed in the wallet - a send
+//! with its inputs still spent - and nothing else would bring the network back in line: a
+//! reorg makes an anti-fee-sniping locktime non-final and Core drops the transaction rather
+//! than hold it), with any unconfirmed transaction they spend from, but not a payment the
+//! wallet only received unless `[wallets.<name>] rebroadcast_received` asks for Bitcoin
+//! Core's rule (see [`rebroadcast_set`]), skipping the ones the upstream's mempool already
+//! holds and classifying its verdicts
 //! ([`classify_rejection`]); over kyoto it re-announces detached, since a peer that already
 //! has the transaction never asks for it and the wait must not hold the actor.
 //!
@@ -1050,6 +1052,9 @@ pub struct BtcActorConfig {
     /// database may be missing an earlier instance's unconfirmed sends spend before a
     /// mempool view is established (see [`BtcActor::send_gate`]).
     pub allow_sends_without_mempool_view: bool,
+    /// `[wallets.<name>] rebroadcast_received`: let the rebroadcast pass resubmit payments
+    /// the wallet only received, as Bitcoin Core's wallet does (see [`rebroadcast_set`]).
+    pub rebroadcast_received: bool,
     /// `[wallets.<name>.spend_policy]`: the recipients this wallet may pay and how much it
     /// may move (see [`crate::btc::policy`]). The default is no policy.
     pub spend_policy: crate::config::SpendPolicyConfig,
@@ -1086,6 +1091,7 @@ pub fn spawn(
         lookahead,
         initial_scan,
         allow_sends_without_mempool_view,
+        rebroadcast_received,
         spend_policy,
         sync_interval,
         reconnect_base,
@@ -1316,6 +1322,9 @@ pub fn spawn(
             sends_without_mempool_view_warning(kyoto)
         );
     }
+    if rebroadcast_received {
+        warn!(target: "rose::audit", wallet = %name, "{REBROADCAST_RECEIVED_WARNING}");
+    }
     let spend_policy = SpendPolicy::from_config(&spend_policy, keys::network(network))
         .map_err(|e| anyhow::anyhow!("wallet '{name}': [wallets.{name}.spend_policy]: {e:#}"))?;
     if let Some(policy) = &spend_policy {
@@ -1359,6 +1368,7 @@ pub fn spawn(
             MempoolRebuild::NotNeeded
         },
         allow_sends_without_mempool_view,
+        rebroadcast_received,
         spend_policy,
         birthday,
         birthday_time,
@@ -1554,6 +1564,8 @@ struct BtcActor {
     initial_scan: u32,
     /// See [`BtcActorConfig::allow_sends_without_mempool_view`]; read by [`Self::send_gate`].
     allow_sends_without_mempool_view: bool,
+    /// See [`BtcActorConfig::rebroadcast_received`]; read by [`Self::rebroadcast_candidates`].
+    rebroadcast_received: bool,
     /// See [`BtcActorConfig::spend_policy`]; `None` is no policy. Enforced by
     /// [`Self::enforce_spend_policy`] on every built transaction before it is signed.
     spend_policy: Option<SpendPolicy>,
@@ -2043,6 +2055,15 @@ fn bitcoind_send_gate(history_unknown: bool) -> Result<(), RpcError> {
     }
     Ok(())
 }
+
+/// What every start logs, and `config check` reports, for a wallet with
+/// `rebroadcast_received` set.
+pub(crate) const REBROADCAST_RECEIVED_WARNING: &str =
+    "rebroadcast_received is set: this wallet re-announces unconfirmed payments it only \
+     received, at every new block. Anyone can pay one of its addresses a low-fee \
+     transaction that drops out of mempools and watch which node announces it again, which \
+     links the address to that node's IP address. Leave the setting off unless the \
+     upstream is a private node only this wallet uses";
 
 /// The warning every start logs for a wallet with `allow_sends_without_mempool_view` set:
 /// what the setting gives up, in terms an operator can act on. Over bitcoind the setting
@@ -3459,16 +3480,17 @@ impl BtcActor {
     /// Resubmit the wallet's unconfirmed transactions to the upstream. See the module doc for
     /// when it runs; this is what it does.
     ///
-    /// The candidate set is every canonical unconfirmed wallet transaction (the wallet's
-    /// own sends and payments it received, exactly Bitcoin Core's
-    /// `ResubmitWalletTransactions`) minus what the upstream's mempool is known to hold
-    /// ([`Self::node_mempool`]).
-    /// Received payments are included on purpose: a signed transaction that was broadcast is
-    /// public data anyone may relay, the sender has no veto short of double-spending it (in
-    /// which case the resubmission is rejected), and a recipient whose sender's wallet never
-    /// rebroadcasts would otherwise wait on them forever. Parents go before children, so an
-    /// own chain of unconfirmed sends is accepted in order rather than the child failing on
-    /// a missing input the next line would have supplied.
+    /// The candidate set is [`rebroadcast_set`] over the canonical unconfirmed wallet
+    /// transactions - what the wallet funded and what that spends from, or, with
+    /// `rebroadcast_received`, all of them (Bitcoin Core's `ResubmitWalletTransactions`) -
+    /// minus what the upstream's mempool is known to hold ([`Self::node_mempool`],
+    /// [`Self::feed_held`]).
+    /// Received payments are left out by default because re-announcing one is a privacy
+    /// leak: a stranger who pays an address a transaction that drops out of mempools can
+    /// watch which node announces it again and link the address to that node's IP address.
+    /// The sender can retransmit it, and the operator can with `sendrawtransaction`. Parents
+    /// go before children, so an own chain of unconfirmed sends is accepted in order rather
+    /// than the child failing on a missing input the next line would have supplied.
     ///
     /// Over bitcoind each verdict is classified ([`classify_rejection`]): an accepted
     /// resubmission and an already-mined one need nothing more; a confirmed conflict (the
@@ -3581,8 +3603,11 @@ impl BtcActor {
             .filter(|wtx| !wtx.chain_position.is_confirmed())
             .map(|wtx| (wtx.tx_node.txid, wtx.tx_node.tx.clone()))
             .collect();
+        let eligible =
+            rebroadcast_set(&unconfirmed, self.funded_txids(), self.rebroadcast_received);
         let candidates = unconfirmed
             .iter()
+            .filter(|(txid, _)| eligible.contains(*txid))
             .filter(|(txid, _)| {
                 !self
                     .node_mempool
@@ -5643,6 +5668,44 @@ fn classify_rejection(code: i32, message: &str, parents: Parents) -> Rebroadcast
     }
 }
 
+/// Which of the wallet's unconfirmed transactions the rebroadcast pass may resubmit.
+///
+/// With `received` (`[wallets.<name>] rebroadcast_received`), all of them: Bitcoin Core's
+/// rule. Otherwise the ones the wallet funded (`funded`, the read view's trust set: some
+/// input is the wallet's), plus every unconfirmed transaction one of those spends from,
+/// directly or through other unconfirmed transactions, since the node needs a parent
+/// before it accepts the child and an own spend of an output already ties the wallet to
+/// it. A payment the wallet only received and has not spent is left to its sender: the
+/// wallet re-announcing it is what lets a stranger link the address it paid to the
+/// node that relays for the wallet.
+fn rebroadcast_set(
+    unconfirmed: &HashMap<Txid, Arc<Transaction>>,
+    funded: &HashSet<Txid>,
+    received: bool,
+) -> HashSet<Txid> {
+    if received {
+        return unconfirmed.keys().copied().collect();
+    }
+    let mut set: HashSet<Txid> = unconfirmed
+        .keys()
+        .filter(|txid| funded.contains(*txid))
+        .copied()
+        .collect();
+    let mut pending: Vec<Txid> = set.iter().copied().collect();
+    while let Some(txid) = pending.pop() {
+        let Some(tx) = unconfirmed.get(&txid) else {
+            continue;
+        };
+        for input in &tx.input {
+            let parent = input.previous_output.txid;
+            if unconfirmed.contains_key(&parent) && set.insert(parent) {
+                pending.push(parent);
+            }
+        }
+    }
+    set
+}
+
 /// What the wallet knows about the transactions `tx` spends: an input funded by a wallet
 /// transaction the wallet holds unconfirmed (an own chain of sends) is a dependency; one
 /// funded by a transaction the wallet does not hold at all - every input of a received
@@ -6070,6 +6133,7 @@ mod tests {
             lookahead: DEFAULT_LOOKAHEAD,
             initial_scan: 0,
             allow_sends_without_mempool_view: false,
+            rebroadcast_received: false,
             spend_policy: Default::default(),
             sync_interval: Duration::from_secs(20),
             reconnect_base: Duration::from_secs(1),
@@ -7634,6 +7698,98 @@ mod tests {
             ]
         );
         assert!(order_parents_first(Vec::new()).is_empty());
+    }
+
+    /// The rebroadcast set (the issue a payment's sender can exploit: a received payment
+    /// re-announced by the wallet links the address it paid to the wallet's upstream).
+    /// By default: what the wallet funded, and every unconfirmed ancestor of that, through
+    /// a chain of any length; never a received payment the wallet has not spent from. With
+    /// `rebroadcast_received`: everything unconfirmed.
+    #[test]
+    fn rebroadcast_set_leaves_received_payments_to_their_sender() {
+        use bdk_wallet::bitcoin::{
+            absolute, transaction, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness,
+        };
+        fn tx(inputs: &[OutPoint]) -> Arc<Transaction> {
+            Arc::new(Transaction {
+                version: transaction::Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: inputs
+                    .iter()
+                    .map(|&previous_output| TxIn {
+                        previous_output,
+                        script_sig: ScriptBuf::new(),
+                        sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                        witness: Witness::new(),
+                    })
+                    .collect(),
+                output: vec![TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: ScriptBuf::new(),
+                }],
+            })
+        }
+        let foreign =
+            |byte: &str, vout| OutPoint::new(Txid::from_str(&byte.repeat(32)).unwrap(), vout);
+        // A received payment nothing of ours spends: the attacker's planted dust.
+        let dust = tx(&[foreign("11", 0)]);
+        // An own send from a confirmed output, and its child spending the change.
+        let send = tx(&[foreign("22", 0)]);
+        let child = tx(&[OutPoint::new(send.compute_txid(), 0)]);
+        // A received payment an own send spends (a caller-built spend of an unconfirmed
+        // receive), itself spending another unconfirmed received payment: both are
+        // needed for the spend to relay, and the spend already ties the wallet to them.
+        let grandparent = tx(&[foreign("33", 0)]);
+        let received_parent = tx(&[OutPoint::new(grandparent.compute_txid(), 0)]);
+        let spends_receive = tx(&[
+            OutPoint::new(received_parent.compute_txid(), 0),
+            foreign("44", 1),
+        ]);
+        let unconfirmed: HashMap<Txid, Arc<Transaction>> = [
+            &dust,
+            &send,
+            &child,
+            &grandparent,
+            &received_parent,
+            &spends_receive,
+        ]
+        .into_iter()
+        .map(|t| (t.compute_txid(), t.clone()))
+        .collect();
+        // The funded set may hold confirmed transactions too; they are not candidates.
+        let confirmed_send = tx(&[foreign("55", 0)]).compute_txid();
+        let funded: HashSet<Txid> = [
+            send.compute_txid(),
+            child.compute_txid(),
+            spends_receive.compute_txid(),
+            confirmed_send,
+        ]
+        .into_iter()
+        .collect();
+
+        let own = rebroadcast_set(&unconfirmed, &funded, false);
+        let expected: HashSet<Txid> = [
+            &send,
+            &child,
+            &spends_receive,
+            &received_parent,
+            &grandparent,
+        ]
+        .into_iter()
+        .map(|t| t.compute_txid())
+        .collect();
+        assert_eq!(own, expected);
+        assert!(
+            !own.contains(&dust.compute_txid()),
+            "the received dust is left out"
+        );
+
+        let all = rebroadcast_set(&unconfirmed, &funded, true);
+        assert_eq!(all, unconfirmed.keys().copied().collect::<HashSet<_>>());
+
+        // Nothing funded: a receive-only wallet (a watch-only deposit wallet) rebroadcasts
+        // nothing by default.
+        assert!(rebroadcast_set(&unconfirmed, &HashSet::new(), false).is_empty());
     }
 
     /// Pins a BDK behaviour: a transaction whose anchor reorged out of

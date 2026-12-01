@@ -84,6 +84,15 @@ dir = "./data/default"
 # first mempool pass at tip, and this setting has no effect there.
 # allow_sends_without_mempool_view = false
 #
+# Bitcoin wallets only: also rebroadcast unconfirmed payments this wallet only received.
+# Off (the default), the wallet rebroadcasts the transactions it funded, plus any
+# unconfirmed transaction one of them spends from; a received payment is its sender's to
+# retransmit. Re-announcing a payment a stranger chose lets anyone who pays one of this
+# wallet's addresses learn which node relays for it, which links the address to that node's
+# IP address. `true` restores Bitcoin Core's rule of resubmitting every unconfirmed wallet
+# transaction, at that cost.
+# rebroadcast_received = false
+#
 # Bitcoin wallets only: the spending policy, which bounds what a caller holding the RPC
 # credentials can do with this wallet's funds. Config file only - no environment variable or
 # RPC changes it, so in an attested enclave the measured image vouches for it. Outputs to

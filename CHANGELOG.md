@@ -7,6 +7,19 @@ project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Security
+
+- **A Bitcoin wallet no longer rebroadcasts payments it only received.** The rebroadcast
+  pass used to resubmit every unconfirmed wallet transaction at each new block, received
+  payments included, as Bitcoin Core's wallet does. That lets anyone link one of the
+  wallet's addresses to the IP address of the node relaying for it: pay the address a
+  low-fee transaction that falls out of mempools, then watch which node announces it
+  again. The pass now resubmits only the transactions the wallet funded, plus any
+  unconfirmed transaction they spend from. A wallet behind a private node can restore the
+  old rule with `[wallets.<name>] rebroadcast_received = true`, which every start logs and
+  `config check` reports as a warning. A dropped incoming payment now waits for its sender
+  (or the operator's `sendrawtransaction`) to come back.
+
 ### Compatibility
 
 - **Wallet crates `zakura-client-backend`/`zakura-client-sqlite` `0.1.0-rc9.3` -> `0.1.0-rc9.8`,

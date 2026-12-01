@@ -20,12 +20,12 @@
 //! the send confirms in 105.
 //!
 //! Both legs then go one step further: a receive whose block is orphaned and whose inputs
-//! the sender then spends elsewhere, confirming the conflict. The wallet resubmits received
-//! payments too (Core's rule, so a sender whose wallet never rebroadcasts cannot leave the
-//! recipient waiting), which is exactly why a merely-forgotten receive would come back; a
-//! double-spent one cannot, and the wallet must recognise that - the payment is evicted
-//! rather than resubmitted at every tip forever - and leave the confirmed balance and the
-//! UTXO set as they were before it arrived. The orphaned output is not money. The orphan
+//! the sender then spends elsewhere, confirming the conflict. The wallet does not resubmit
+//! a payment it only received (that is its sender's to do, and re-announcing one leaks
+//! which node relays for the wallet), so nothing brings the payment back; the wallet must
+//! still recognise that it is dead - the payment is evicted rather than held unconfirmed
+//! forever - and leave the confirmed balance and the UTXO set as they were before it
+//! arrived. The orphaned output is not money. The orphan
 //! is funded from a coinbase output the wallet never held, so nothing the wallet watches
 //! is in the conflict. Over bitcoind that is still enough: the emitter hands the wallet
 //! every block, and BDK's block apply inserts any transaction that conflicts with one the
@@ -392,8 +392,7 @@ async fn reorg_flow(backend: BtcBackend) {
 
     // 4. An orphaned receive whose sender double-spends it. Confirm a second receive at
     //    the next height and invalidate its block: the payment falls back into the node's
-    //    mempool (and the wallet, which resubmits received payments too, would keep it
-    //    there). Then the sender - the node's wallet - spends the same inputs to the miner
+    //    mempool. Then the sender - the node's wallet - spends the same inputs to the miner
     //    with a fee no replacement rule can refuse, and that conflict confirms in the
     //    replacement block. The wallet must end with the payment evicted: gone from
     //    `gettransaction`, the unconfirmed balance back at zero, the confirmed balance and

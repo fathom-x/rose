@@ -306,9 +306,9 @@ async fn btc_p2p_mempool_feed_gives_the_kyoto_wallet_zero_conf() {
     assert!(!mempool.contains(&txid4), "{mempool:?}");
     // Mine the replacement, then keep the chain moving: each block is a scan tip at which
     // a settled snapshot's eviction takes effect. The node re-lists its mempool every ten
-    // seconds and the source collects each answer for thirty, so a few blocks suffice; a
-    // rebroadcast of the dead receive at any of these tips is rejected by the node (its
-    // input is spent by a confirmed transaction) and changes nothing.
+    // seconds and the source collects each answer for thirty, so a few blocks suffice. The
+    // wallet does not rebroadcast a payment it only received, so nothing re-announces the
+    // dead receive meanwhile.
     node.mine(1).await;
     let mut height = 104;
     rose.wait_height(height).await;

@@ -74,6 +74,20 @@ project adheres to [Semantic Versioning](https://semver.org).
   pass, and the drain services txid-shaped requests first, so while any enhancement is outstanding
   the searches were computed only to be dropped at the pass boundary. They are read when a pass
   can service them; status obligations do not hold them back.
+- **Bitcoin (kyoto): the light client no longer re-derives its whole script set on every
+  block.** `bdk_kyoto` 0.17 -> 0.19 (and `bip157` 0.6 -> 0.9): the client now reads the
+  scripts the wallet's index already holds instead of deriving every one of them from the
+  descriptor on each update (an EC multiplication per script, about 5 s per block at a
+  lookahead of 50,000), and grows its set inside a pass as blocks reveal indexes, so a
+  restore discovers until the gap in one pass where it used to rebuild the client once per
+  lookahead of history. The client is still rebuilt when the wallet's own reveals
+  (`getnewaddress`, change) carry its window more than half a lookahead past the set, and
+  the light client's set now covers the wallet's whole window (it used to end one index
+  short).
+  On the capacity benchmark (72 received outputs, lookahead 50,000, two CPUs): catch-up per
+  block 6.07 s -> 1.01 s (the benchmark's floor), a from-seed restore 25.6 s -> 8.4 s,
+  startup 12.1 s -> 6.3 s. `bip157` 0.7 removed `Builder::data_dir`, which 0.6 accepted
+  and ignored, so the empty `<wallet>/btc/kyoto/` directory is no longer created.
 
 ### Added
 

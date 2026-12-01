@@ -2209,14 +2209,14 @@ const RESTORE_MNEMONIC: &str = "mechanic vehicle helmet decide plug gorilla fros
     stage";
 
 /// A daemon under test: spawned with both pipes drained by reader threads (as
-/// `run_with_timeout`), polled until `ready` holds or it exits, then killed. Returns the exit
-/// status if it exited on its own (`None` if it was still running and had to be killed) with
-/// everything it wrote.
+/// `run_with_timeout`), polled until `ready` holds for what it has written to stderr so far
+/// or it exits, then killed. Returns the exit status if it exited on its own (`None` if it
+/// was still running and had to be killed) with everything it wrote.
 #[cfg(feature = "bitcoin")]
 fn run_daemon_until(
     mut cmd: Command,
     timeout: Duration,
-    ready: impl Fn() -> bool,
+    ready: impl Fn(&str) -> bool,
 ) -> (Option<std::process::ExitStatus>, Output) {
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -2226,24 +2226,34 @@ fn run_daemon_until(
         .expect("spawning rose");
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let readers = (
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             std::io::Read::read_to_end(&mut out_pipe, &mut buf).expect("reading stdout");
             buf
         }),
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            std::io::Read::read_to_end(&mut err_pipe, &mut buf).expect("reading stderr");
-            buf
-        }),
+        {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match std::io::Read::read(&mut err_pipe, &mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => seen.lock().unwrap().extend_from_slice(&chunk[..n]),
+                        Err(e) => panic!("reading stderr: {e}"),
+                    }
+                }
+            })
+        },
     );
     let deadline = Instant::now() + timeout;
     let exited = loop {
         if let Some(status) = child.try_wait().expect("polling rose") {
             break Some(status);
         }
-        if ready() || Instant::now() >= deadline {
+        let ready_now = ready(&String::from_utf8_lossy(&seen.lock().unwrap()));
+        if ready_now || Instant::now() >= deadline {
             child.kill().ok();
             child.wait().ok();
             break None;
@@ -2256,7 +2266,11 @@ fn run_daemon_until(
         Output {
             status,
             stdout: readers.0.join().expect("stdout reader"),
-            stderr: readers.1.join().expect("stderr reader"),
+            stderr: {
+                readers.1.join().expect("stderr reader");
+                let stderr = std::mem::take(&mut *seen.lock().unwrap());
+                stderr
+            },
         },
     )
 }
@@ -2500,9 +2514,11 @@ fn run_restore_if_empty_restores_a_kyoto_wallet_then_serves_it() {
     // First boot: nothing on disk, the phrase in the environment. Wait past the restore
     // itself for the wallet's actor to come up, so the kill lands on a daemon that was
     // serving the restored wallet rather than one still on its way there.
-    let (exited, out) = run_daemon_until(run_cmd(true), Duration::from_secs(60), || {
-        kyoto_actor_connected(&dir.path().join("btc"))
-    });
+    let (exited, out) = run_daemon_until(
+        run_cmd(true),
+        Duration::from_secs(60),
+        kyoto_actor_connected,
+    );
     assert!(
         exited.is_none(),
         "the daemon should have kept running after the restore; it exited {:?}:\n{}",
@@ -2571,12 +2587,11 @@ fn run_restore_if_empty_restores_a_kyoto_wallet_then_serves_it() {
 
     // Second boot, no phrase available: the wallet is already there, so none is needed.
     let before = std::fs::read(&keys).unwrap();
-    // A fresh datadir would carry the marker over from the first boot; the restore's output
-    // is what a repeat can be told apart by, so clear the marker first.
-    std::fs::remove_dir_all(dir.path().join("btc").join("btc").join("kyoto")).unwrap();
-    let (exited, out) = run_daemon_until(run_cmd(false), Duration::from_secs(60), || {
-        kyoto_actor_connected(&dir.path().join("btc"))
-    });
+    let (exited, out) = run_daemon_until(
+        run_cmd(false),
+        Duration::from_secs(60),
+        kyoto_actor_connected,
+    );
     assert!(
         exited.is_none(),
         "the second boot should have served the initialized wallet; it exited {:?}:\n{}",
@@ -2662,7 +2677,7 @@ fn run_restore_if_empty_creates_a_watch_only_wallet_from_rose_xpub() {
             c
         },
         Duration::from_secs(60),
-        || kyoto_actor_connected(&dir.path().join("btc")),
+        kyoto_actor_connected,
     );
     assert!(
         exited.is_none(),
@@ -2712,14 +2727,13 @@ fn run_restore_if_empty_creates_a_watch_only_wallet_from_rose_xpub() {
     assert!(!both.path().join("btc").join("keys.toml").exists());
 }
 
-/// "The daemon is serving the wallet": the kyoto light client creates its header/filter
-/// store under the wallet directory on its first dial, which the actor makes as it spawns -
-/// after the restore hook has run and the node has taken over - so the directory's
-/// appearance is the signal to stop the daemon. (`init` never creates it; only a running
-/// actor does.)
+/// "The daemon is serving the wallet": the kyoto actor logs its light client's start on its
+/// first dial, which it makes as it spawns - after the restore hook has run and the node
+/// has taken over - so that line on stderr is the signal to stop the daemon. (`init` never
+/// starts a light client; only a running actor does.)
 #[cfg(feature = "bitcoin")]
-fn kyoto_actor_connected(wallet_dir: &std::path::Path) -> bool {
-    wallet_dir.join("btc").join("kyoto").exists()
+fn kyoto_actor_connected(stderr: &str) -> bool {
+    stderr.contains("kyoto light client started")
 }
 
 // ---------------------------------------------------------------------------------------

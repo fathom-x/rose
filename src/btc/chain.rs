@@ -341,12 +341,11 @@ pub fn resolve_for_wallet(
         .or(config.bitcoind.server.as_deref())
         .unwrap_or("bitcoind");
     // The light client carries no credentials and no cleartext gate, so it shares none of the
-    // bitcoind branch's endpoint state - only the wallet's own directory, for its header store.
+    // bitcoind branch's endpoint state, and it keeps nothing on disk.
     if is_kyoto_token(token) {
         let peers = resolve_kyoto_peers(token)?;
-        let data_dir = crate::config::btc_kyoto_dir(&entry.dir);
         return Ok(BtcEndpoint::Kyoto(
-            crate::btc::kyoto::KyotoEndpoint::new(network, peers, data_dir)
+            crate::btc::kyoto::KyotoEndpoint::new(network, peers)
                 .with_receive_window(config.backend.p2p_receive_window_bytes),
         ));
     }

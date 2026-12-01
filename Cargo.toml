@@ -241,8 +241,8 @@ bdk_bitcoind_rpc = { version = "0.22", optional = true }
 # client that peers over the Bitcoin P2P layer with no server and no credentials. Async and
 # event-driven (the node runs as its own task and emits `Update`s), unlike the blocking
 # bitcoind emitter - the actor dispatches between the two shapes. Tracks `bdk_wallet 3.x`
-# (`bdk_kyoto ^0.17` depends on `bdk_wallet ^3`), so keep the three lines paired when bumping.
-bdk_kyoto = { version = "0.17", optional = true }
+# (`bdk_kyoto ^0.19` depends on `bdk_wallet ^3`), so keep the three lines paired when bumping.
+bdk_kyoto = { version = "0.19", optional = true }
 # HTTPS for the BDK engine's mempool.space fee oracle (`src/btc/fees.rs`). Composes the
 # existing hyper 1 + rustls 0.23 stack into a TLS connector; `webpki-tokio` uses the compiled-in
 # Mozilla root set rather than reading the host trust store, so the fee lookup behaves the same

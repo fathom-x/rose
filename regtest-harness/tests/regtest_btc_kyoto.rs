@@ -1,12 +1,12 @@
 //! End-to-end test of the BDK engine's **kyoto** chain source: a bitcoin wallet speaking
 //! BIP-157/158 to a real regtest Bitcoin Core serving compact block filters
 //! (`-blockfilterindex -peerblockfilters`) - the first live coverage the kyoto backend has.
-//! It walks: a first sync from genesis (`ScanType::Recovery` anchored at the regtest
+//! It walks: a first sync from genesis (`ScanKind::Recovery` anchored at the regtest
 //! genesis floor), the no-mempool posture (a receive is invisible until it confirms), a
 //! confirmed receive found via a filter match, a wallet-built send priced by kyoto's own
 //! P2P fee signals (the relay floor + recent-block estimate - regtest has no mempool.space,
 //! so this is the one path that exercises them end-to-end) and broadcast via
-//! `submit_package`, checkpoint persistence across a restart (`ScanType::Sync`), and a
+//! `submit_package`, checkpoint persistence across a restart (`ScanKind::Sync`), and a
 //! second send from the resumed wallet spending the first send's change - priced by an
 //! explicit `fee_rate`, the operator's override for exactly this oracle-less backend.
 //! Last, `scripts/conformance.py --coin bitcoin` against the live kyoto wallet: several
@@ -459,7 +459,7 @@ async fn btc_wallet_receives_and_sends_over_kyoto_bip157() {
     assert_eq!(send_entry["amount"].as_f64(), Some(-0.25));
     assert_eq!(send_entry["confirmations"], json!(1));
 
-    // The checkpoint survives a restart: the resumed wallet takes `ScanType::Sync` (its
+    // The checkpoint survives a restart: the resumed wallet takes `ScanKind::Sync` (its
     // latest checkpoint is now well above 0) instead of re-running the recovery scan,
     // and its balance is intact.
     let balance_before = rose

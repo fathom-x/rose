@@ -273,8 +273,9 @@ it reveals the wallet's entire transaction graph, though it cannot spend.
   with `coin`, `server`, `conn_state`, `synced_height`. A first sync is 503 `reason=syncing`;
   a dropped or hung upstream 503 `reason=upstream_down`. No `scan_lag` or enhancement
   backlog on this path.
-- **A kyoto wallet's `<wallet>/btc/kyoto/` directory stays empty.** The light client keeps its
-  header chain in memory, and a restart does not rebuild it from genesis: a synced wallet
+- **A kyoto wallet keeps nothing on disk but its wallet database.** The light client keeps
+  its header chain in memory (an older release created an empty `<wallet>/btc/kyoto/`
+  directory, which `rescan` still removes), and a restart does not rebuild it from genesis: a synced wallet
   resumes a few blocks below its own recorded tip, so a restart costs a peer handshake and a
   handful of headers and filters. The log's `kyoto light client started ... from=<height>` and
   `the light client caught up ... elapsed_ms=<n>` lines show where that time goes. The

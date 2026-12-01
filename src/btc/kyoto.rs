@@ -60,7 +60,7 @@
 //! [`KyotoFailure::HeaderSync`], which the actor treats like any transport failure - drop
 //! the connection, redial with backoff. A redial builds a **fresh** header tree from the
 //! wallet's own checkpoint chain, whose tip carries no bits requirement, so the fork is
-//! accepted on the retry. bdk_kyoto's `ScanType::Sync` starts that tree 7 blocks back, which
+//! accepted on the retry. a [`ScanKind::Sync`] starts that tree 7 blocks back, which
 //! covers a shallow fork; deeper ones (testnet reorgs run tens of blocks) would restart *on*
 //! the stale branch and fail again, so the actor counts consecutive header-sync failures and
 //! [`resync_depth`] escalates each further redial geometrically from the wallet's checkpoint
@@ -68,22 +68,21 @@
 //! birthday anchor or the shipped floor) - never genesis. A delivered update resets the count.
 //! While it lasts the outage is honest: the wallet reports `Down`/`Syncing`, not `Ready`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context as _};
 use bdk_kyoto::bip157::{AddrV2, ServiceFlags};
 use bdk_kyoto::builder::{Builder, BuilderExt as _};
-use bdk_kyoto::{HashCheckpoint, Info, Requester, ScanType, TrustedPeer, Update, Warning};
-use bdk_wallet::bitcoin::{BlockHash, FeeRate, Transaction, Txid};
+use bdk_kyoto::{HashCheckpoint, Info, Requester, SyncConfig, TrustedPeer, Update, Warning};
+use bdk_wallet::bitcoin::{BlockHash, FeeRate, Transaction};
 use bdk_wallet::chain::CheckPoint;
 use bdk_wallet::{KeychainKind, Wallet};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::btc::fee_samples::{BlockSample, FeeSamples};
 use crate::coin::BitcoinNetwork;
@@ -234,92 +233,64 @@ pub(crate) fn scan_floor(network: BitcoinNetwork) -> Option<&'static ScanFloor> 
 /// The scripts one light client connection matches filters against, as the highest
 /// derivation index watched per keychain, and where its scan started.
 ///
-/// bdk_kyoto hands bip157 a fixed set when the client is built: from index 0 through
-/// `last_revealed + lookahead - 1` of each keychain - the wallet's `[wallets.<name>]
-/// lookahead` either way, since rose passes it as a [`ScanType::Recovery`]'s
-/// `used_script_index` and a [`ScanType::Sync`] uses it by itself; there is no separate
-/// light-client number, because the node fetching a block is worth nothing unless the
-/// wallet's own index attributes the output, and it attributes only within its lookahead.
-/// It extends the set after each delivered update, to its own index's
-/// `last_revealed + lookahead - 1`, but never rescans the blocks already passed. So as a
-/// scan reveals addresses the wallet's window walks past the watched set, and from then on
-/// a payment to an index beyond it matches no filter and is never fetched: with the fixed
-/// 100-script recovery set rose used to pass, a restore recovered about 120 used addresses
-/// per keychain, then reported synced with the rest of the funds missing. The
-/// block-by-block backend has no such ceiling, since every output of every block meets the
-/// index.
+/// bdk_kyoto matches filters against every script its own copy of the wallet's index holds
+/// (`all_spks`: index 0 through `last_revealed + lookahead` of each keychain, the wallet's
+/// `[wallets.<name>] lookahead` - there is no separate light-client number, because the
+/// node fetching a block is worth nothing unless the wallet's own index attributes the
+/// output, and it attributes only within its lookahead). The copy is taken when the client
+/// is built and grows inside the pass: a block that pays an index reveals it there and
+/// adds the lookahead past it before the next filter is checked. So a scan discovers until
+/// the gap by itself, in one pass, as Core's does; and what the copy never sees are the
+/// wallet's own reveals after the build - addresses `getnewaddress` hands out, and change
+/// a send takes.
 ///
-/// [`ScriptWatch::rescan_from`] is the check the actor runs after every applied update:
-/// when the set bdk_kyoto would build for the index as it now stands reaches past the set
-/// this connection has, it answers the checkpoint to rebuild the client from with the set
-/// that index now gives, and the actor keeps the wallet at `Syncing` and restarts until a
-/// pass reveals nothing past what it watched - a restore that discovers until the gap, as
-/// Core's does, in as many passes as the history is lookaheads long (a wider `lookahead`,
-/// or an `initial_scan` floor, means fewer). Measured by bdk_kyoto's own formula, deliberately: its set ends one
-/// index short of the window the wallet attributes within (`last_revealed + lookahead`),
-/// so held to the wallet's window every fresh `Sync` connection would rebuild once for
-/// nothing. That last index is upstream's to watch (`TODO(upstream)`); until it does, the
-/// gap a kyoto wallet bridges is one address narrower than its lookahead.
-///
-/// What moved the window decides how soon. A discovery - a payment the pass found at an
-/// index the wallet had not revealed before the update, the way a restore finds its
-/// history - whose window reaches past the set means the blocks already passed may hold
-/// more payments the set could not match: the rebuild follows at once, which is what
-/// makes a restore discover until the gap. A reveal by `getnewaddress` (or a change
-/// address a send takes), and a payment to an address so handed out, get half a lookahead
-/// of slack (`slack`): the client is rebuilt only once the window has outrun its set by
-/// more than `lookahead / 2`. Held exactly to the window, a wallet handing out an address
-/// per deposit rebuilt the client, and its whole script set, on nearly every block (5 s
-/// per block at a lookahead of 50,000 for the rebuild alone). The slack costs
-/// nothing the wallet can see: an address it handed out is always within the set, which
-/// reaches `lookahead - 1` past the index revealed when the connection was built while the
-/// rebuild comes after `lookahead / 2` reveals at the latest (a handed-out address past the
-/// set rebuilds at once regardless); what waits for the rebuild is a payment to an index
-/// nobody has handed out yet (derived elsewhere from the xpub, the `initial_scan` case),
-/// which the rebuild's recovery scan from the connection's start then finds.
+/// [`ScriptWatch::rescan_from`] is the check the actor runs after every applied update for
+/// those: when the wallet's index has outrun the set this connection watches, it answers
+/// the checkpoint to rebuild the client from, so the new copy holds the wallet's reveals.
+/// Not at once: a reveal gets half a lookahead of slack (`slack`), and the client is rebuilt
+/// only once the wallet's window (`last_revealed + lookahead`) has run more than
+/// `lookahead / 2` past the set. Held
+/// exactly to the window, a wallet handing out an address per deposit rebuilt the client,
+/// and its whole script set, on nearly every block. The slack costs nothing the wallet can
+/// see: an address it handed out is always within the set, which reaches `lookahead` past
+/// the index revealed when the connection was built while the rebuild comes after
+/// `lookahead / 2` reveals at the latest; what waits for the rebuild is a payment to an
+/// index nobody has handed out yet (derived elsewhere from the xpub, the `initial_scan`
+/// case), which the rebuild's recovery scan from the connection's start then finds.
 #[derive(Debug, Clone)]
 pub struct ScriptWatch {
-    /// Where this connection's scan started: the lowest a rescan from it ever goes.
+    /// Where this connection's scan started: where a rescan from it starts again.
     start: HashCheckpoint,
     /// The highest index in the set, per keychain.
     watched: BTreeMap<KeychainKind, u32>,
-    /// How far past the set the wallet's window may run on reveals alone before the
+    /// How far past the set the wallet's window may run on its own reveals before the
     /// client is rebuilt: `lookahead / 2`.
     slack: u32,
 }
 
 impl ScriptWatch {
-    /// The set bdk_kyoto builds for `wallet` under `scan`, starting at `start`.
-    fn new(wallet: &Wallet, scan: ScanType, start: HashCheckpoint) -> Self {
-        let lookahead = wallet.spk_index().lookahead();
-        let scripts = match scan {
-            ScanType::Sync => lookahead,
-            ScanType::Recovery {
-                used_script_index, ..
-            } => used_script_index,
-        };
-        let slack = lookahead / 2;
-        let watched = [KeychainKind::External, KeychainKind::Internal]
+    /// The set bdk_kyoto builds for `wallet`, the scan starting at `start`: every script
+    /// the wallet's index holds.
+    fn new(wallet: &Wallet, start: HashCheckpoint) -> Self {
+        let index = wallet.spk_index();
+        let watched = KEYCHAINS
             .into_iter()
-            .map(|keychain| {
-                let revealed = wallet.spk_index().last_revealed_index(keychain);
-                (keychain, watched_through(revealed, scripts))
-            })
+            .filter_map(|keychain| stored_through(wallet, keychain).map(|i| (keychain, i)))
             .collect();
         Self {
             start,
             watched,
-            slack,
+            slack: index.lookahead() / 2,
         }
     }
 
-    /// Mirror the extension bdk_kyoto applies after delivering an update whose highest
-    /// used indices were `last_active`: its own index revealed through each of them, and
-    /// the next update's filters are matched through that plus the wallet's `lookahead`.
-    /// Only ever widens: a keychain the update did not touch keeps its set.
+    /// Mirror what bdk_kyoto's copy of the index did while building an update whose
+    /// highest used indices were `last_active`: revealed through each of them, and
+    /// replenished its lookahead past it. Only ever widens: a keychain the update did not
+    /// touch keeps its set.
     fn extend(&mut self, last_active: &BTreeMap<KeychainKind, u32>, lookahead: u32) {
         for (keychain, used) in last_active {
-            let through = watched_through(Some(*used), lookahead);
+            let through = used.saturating_add(lookahead);
             self.watched
                 .entry(*keychain)
                 .and_modify(|w| *w = (*w).max(through))
@@ -327,114 +298,59 @@ impl ScriptWatch {
         }
     }
 
-    /// After the actor applied this connection's update, whose highest used indexes were
-    /// `last_active` and before which the wallet had revealed through `revealed_before`:
-    /// `None` when the set bdk_kyoto would build for the index as it now stands is within
-    /// this connection's, so the scan is complete; else the checkpoint to rebuild the
-    /// client from. That is the wallet's own checkpoint just below the earliest block that
-    /// may hold a payment the set missed - the first block that paid an index whose reveal
-    /// put an unwatched one in the window ([`first_reveal_past`]) - or, when no block did
-    /// (the addresses were revealed by `getnewaddress`), the scan's own start, since such
-    /// a payment could sit anywhere in the band. Clamped at the start either way, like a
-    /// resync. A keychain needs the rebuild when a discovery (a used index past
-    /// `revealed_before`) put the window past the set, when an address the wallet handed
-    /// out lies past the set, or when the window has been carried more than `slack` past
-    /// it otherwise.
-    pub fn rescan_from(
-        &self,
-        wallet: &Wallet,
-        last_active: &BTreeMap<KeychainKind, u32>,
-        revealed_before: &BTreeMap<KeychainKind, u32>,
-    ) -> Option<HashCheckpoint> {
+    /// After the actor applied this connection's update (and [`Self::extend`]ed the set by
+    /// it): `None` when the wallet's index is within what this connection watches, give or
+    /// take the slack; else the checkpoint to rebuild the client from, which is the scan's
+    /// own start, since a payment to an index the set lacks could sit anywhere in the band
+    /// it scanned. A keychain needs the rebuild when the scripts its index holds reach more
+    /// than `slack` past the set (an address handed out past the set always does: its
+    /// lookahead alone is twice the slack).
+    pub fn rescan_from(&self, wallet: &Wallet) -> Option<HashCheckpoint> {
         let index = wallet.spk_index();
-        let lookahead = index.lookahead();
-        // Read once, and only if a keychain needs it: the canonical transaction list is a
-        // pass over the whole graph.
-        let mut heights: Option<HashMap<Txid, u32>> = None;
         let mut needed = false;
-        let mut earliest: Option<u32> = None;
-        for (keychain, watched) in &self.watched {
-            let revealed = index.last_revealed_index(*keychain);
-            let discovered_past = last_active.get(keychain).is_some_and(|used| {
-                revealed_before.get(keychain).is_none_or(|r| *used > *r)
-                    && watched_through(Some(*used), lookahead) > *watched
-            });
-            let handed_out_past = revealed.is_some_and(|r| r > *watched);
-            let window_past_slack =
-                watched_through(revealed, lookahead) > watched.saturating_add(self.slack);
-            if !(discovered_past || handed_out_past || window_past_slack) {
+        for keychain in KEYCHAINS {
+            let watched = self.watched.get(&keychain).copied();
+            let stored = stored_through(wallet, keychain);
+            let past = match (stored, watched) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some(stored), Some(watched)) => stored > watched.saturating_add(self.slack),
+            };
+            if !past {
                 continue;
             }
             needed = true;
-            let heights = heights.get_or_insert_with(|| confirmed_heights(wallet));
-            let first = first_reveal_past(*watched, lookahead);
-            let from = index
-                .keychain_outpoints(*keychain)
-                .rev()
-                .take_while(|(i, _)| *i >= first)
-                .filter_map(|(_, outpoint)| heights.get(&outpoint.txid).copied())
-                .min();
             info!(
                 keychain = ?keychain,
                 watched,
                 slack = self.slack,
-                revealed,
-                lookahead,
-                from,
-                "the scan revealed addresses past the scripts the light client watched"
+                revealed = index.last_revealed_index(keychain),
+                stored,
+                "the wallet revealed addresses past the scripts the light client watched"
             );
-            earliest = match (earliest, from) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
         }
-        if !needed {
-            return None;
-        }
-        let tip = wallet.latest_checkpoint();
-        let depth = match earliest {
-            Some(height) => tip.height().saturating_sub(height.saturating_sub(1)),
-            None => u32::MAX,
-        };
-        Some(resync_checkpoint(&tip, depth, self.start))
+        needed.then_some(self.start)
     }
 }
 
-/// The highest index among `scripts` scripts peeked from index 0 past `last_revealed`:
-/// bdk_kyoto's `peek_scripts`, which takes `last_revealed.unwrap_or(0) + scripts` of the
-/// keychain's unbounded iterator.
-fn watched_through(last_revealed: Option<u32>, scripts: u32) -> u32 {
-    last_revealed
-        .unwrap_or(0)
-        .saturating_add(scripts)
-        .saturating_sub(1)
-}
+const KEYCHAINS: [KeychainKind; 2] = [KeychainKind::External, KeychainKind::Internal];
 
-/// The lowest index whose reveal puts an index past `watched` in the window
-/// ([`watched_through`] of it exceeds `watched`): the first payment at or above it is the
-/// earliest block a set this wide could have missed anything after.
-fn first_reveal_past(watched: u32, lookahead: u32) -> u32 {
-    watched.saturating_add(2).saturating_sub(lookahead)
-}
-
-/// The confirmation height of every confirmed wallet transaction.
-fn confirmed_heights(wallet: &Wallet) -> HashMap<Txid, u32> {
-    use bdk_wallet::chain::ChainPosition;
+/// The highest index whose script `wallet`'s index holds for `keychain` (revealed ones and
+/// the lookahead past them): the set bdk_kyoto matches a client built now against.
+fn stored_through(wallet: &Wallet, keychain: KeychainKind) -> Option<u32> {
     wallet
-        .transactions()
-        .filter_map(|wtx| match wtx.chain_position {
-            ChainPosition::Confirmed { anchor, .. } => {
-                Some((wtx.tx_node.txid, anchor.block_id.height))
-            }
-            ChainPosition::Unconfirmed { .. } => None,
-        })
-        .collect()
+        .spk_index()
+        .inner()
+        .all_spks()
+        .range((keychain, u32::MIN)..=(keychain, u32::MAX))
+        .next_back()
+        .map(|((_, index), _)| *index)
 }
 
 /// How far back the *second* consecutive header-sync failure restarts the light client, in
 /// blocks below the wallet's checkpoint tip, and the factor each further failure multiplies
 /// it by (see [`resync_depth`]). The first failure needs no depth of its own: a plain redial
-/// already starts 7 blocks back (bdk_kyoto's `ScanType::Sync`), enough for a shallow fork.
+/// already starts 7 blocks back (a [`ScanKind::Sync`]), enough for a shallow fork.
 /// 16 then 64 covers the reorg depths testnet actually produces within two more redials;
 /// past that the schedule is only there to guarantee convergence on the first-scan start.
 const RESYNC_BASE_DEPTH: u32 = 16;
@@ -497,7 +413,7 @@ pub(crate) fn fatal_sync_warning(warning: &Warning) -> Option<String> {
 
 /// How far below the wallet's checkpoint tip the next redial should rebuild the light
 /// client, given how many header-sync failures in a row preceded it. `None` is a plain
-/// `ScanType::Sync` redial (which bdk_kyoto already starts 7 blocks back): the first retry,
+/// [`ScanKind::Sync`] redial (which bdk_kyoto already starts 7 blocks back): the first retry,
 /// and the steady state. From the second failure on, [`RESYNC_BASE_DEPTH`] multiplied by
 /// [`RESYNC_ESCALATION`] per further failure, saturating - a saturated depth resolves to the
 /// first-scan start in [`resync_checkpoint`].
@@ -620,7 +536,7 @@ pub(crate) fn anchor_reorg_margin(network: BitcoinNetwork) -> u32 {
 
 /// A resolved kyoto endpoint. Unlike [`BitcoindEndpoint`](super::chain::BitcoindEndpoint)
 /// there are no credentials to carry or gate - the P2P layer authenticates nothing - so this
-/// holds only peer selection and where kyoto keeps its own header/filter database.
+/// holds only peer selection. bip157 keeps nothing on disk.
 #[derive(Clone, Debug)]
 pub struct KyotoEndpoint {
     network: BitcoinNetwork,
@@ -631,16 +547,6 @@ pub struct KyotoEndpoint {
     /// outbound socket has this receive buffer, so the peer never has more than one window
     /// in flight (`btc::net`). `None` is an ordinary dial.
     receive_window: Option<u32>,
-    /// Where kyoto is *told* to keep its store, beside the BDK wallet database at
-    /// `<wallet>/btc/kyoto`.
-    ///
-    /// **Inert in `bip157` 0.6.x**: `Builder::data_dir` records the path and `node.rs`
-    /// destructures it as `data_path: _`, so nothing is written - the crate's own
-    /// `write_tables` for the peer book is `#[allow(unused)]`. The wiring is kept because it
-    /// is the documented API and the store is the crate's stated direction, but do not read
-    /// an empty directory here as a bug. The practical consequence is in `scan_type`: with
-    /// no header store, a scan that does not reach the tip resumes from nothing.
-    data_dir: PathBuf,
     required_peers: u8,
 }
 
@@ -664,12 +570,8 @@ pub fn describe_peers(peers: &[(IpAddr, Option<u16>)]) -> String {
 }
 
 impl KyotoEndpoint {
-    /// Build an endpoint from a resolved peer list and the wallet's kyoto data directory.
-    pub fn new(
-        network: BitcoinNetwork,
-        peers: Vec<(IpAddr, Option<u16>)>,
-        data_dir: PathBuf,
-    ) -> Self {
+    /// Build an endpoint from a resolved peer list.
+    pub fn new(network: BitcoinNetwork, peers: Vec<(IpAddr, Option<u16>)>) -> Self {
         // With an explicit peer list the node is whitelist-only (see `connect`), and the
         // requirement is ONE connection whatever the list's length. Two things decide that.
         // A requirement above the number of peers named can never be satisfied - kyoto keeps
@@ -688,7 +590,6 @@ impl KyotoEndpoint {
         Self {
             network,
             peers,
-            data_dir,
             required_peers,
             receive_window: None,
         }
@@ -775,17 +676,7 @@ impl KyotoEndpoint {
         let (scan_type, start, target) = self.scan_plan(wallet, birthday, resync, rescan);
         let tree_start = start.height;
         let resolution = target.map(|target| (tree_start, target));
-        let watch = ScriptWatch::new(wallet, scan_type, start);
-
-        // Created so the path exists the moment the crate starts honoring it; today it stays
-        // empty (see `data_dir`). Cheap, and it keeps the failure mode "empty directory"
-        // rather than "kyoto silently declines a path it cannot write".
-        std::fs::create_dir_all(&self.data_dir).with_context(|| {
-            format!(
-                "create the kyoto header/filter store at {}",
-                self.data_dir.display()
-            )
-        })?;
+        let watch = ScriptWatch::new(wallet, start);
 
         // With a bounded window the peers are dialed through loopback stand-ins
         // (`btc::net::WindowRelay`): bound here so their ports are known before the
@@ -822,7 +713,6 @@ impl KyotoEndpoint {
             RESPONSE_TIMEOUT
         };
         let mut builder = Builder::new(network)
-            .data_dir(self.data_dir.clone())
             .required_peers(self.required_peers)
             .handshake_timeout(DIAL_TIMEOUT)
             .response_timeout(response_timeout)
@@ -849,10 +739,15 @@ impl KyotoEndpoint {
             builder = builder.whitelist_only();
         }
 
-        let client = builder
-            .build_with_wallet(wallet, scan_type)
-            .map_err(|e| anyhow!("build the kyoto light client: {e}"))
-            .with_context(|| format!("connect to {}", self.describe()))?;
+        let client = match scan_type {
+            ScanKind::Sync => {
+                builder.build_with_wallet(wallet, SyncConfig::sync_from_last_checkpoint().build())
+            }
+            ScanKind::Recovery(checkpoint) => builder
+                .build_with_wallet(wallet, SyncConfig::wallet_recovery_sync(checkpoint).build()),
+        }
+        .map_err(|e| anyhow!("build the kyoto light client: {e}"))
+        .with_context(|| format!("connect to {}", self.describe()))?;
 
         // Everything the light client spawns goes onto this runtime (`LightClient::start`
         // and the tasks below all use `tokio::spawn`, which targets the entered context),
@@ -902,13 +797,19 @@ impl KyotoEndpoint {
             let mut warns = logging.warning_subscriber;
             let info_drain = async {
                 while let Some(msg) = info.recv().await {
-                    if let Info::Progress(progress) = &msg {
-                        progress_tx.send_replace(Some(KyotoProgress {
-                            fraction: progress.fraction_complete(),
-                            chain_height: progress.chain_height(),
-                        }));
+                    match msg {
+                        Info::NewChainHeight(_)
+                        | Info::CFHeadersAdded(_)
+                        | Info::FilterAdded(_) => {
+                            progress_tx.send_modify(|progress: &mut Option<KyotoProgress>| {
+                                *progress = Some(progress.unwrap_or_default().with(&msg));
+                            });
+                            // One per filter: a first sync's worth at debug would drown
+                            // the rest.
+                            trace!(upstream = %describe, "kyoto: {msg}");
+                        }
+                        _ => debug!(upstream = %describe, "kyoto: {msg}"),
                     }
-                    debug!(upstream = %describe, "kyoto: {msg}");
                 }
             };
             let warn_drain = async {
@@ -1023,7 +924,7 @@ impl KyotoEndpoint {
     /// whether a birthday-anchor resolution should run beside it.
     ///
     /// A wallet that has synced before resumes from its own checkpoint
-    /// ([`ScanType::Sync`], which kyoto walks back by a reorg margin itself); everything
+    /// ([`ScanKind::Sync`], which kyoto walks back by a reorg margin itself); everything
     /// below is the first-sync case. A recorded anchor - resolved by an earlier run of the
     /// task below, or by `init` against a bitcoind - starts the scan at the birthday
     /// itself. Only the anchor-less first scan starts at [`recovery_floor`], and it is the
@@ -1045,7 +946,7 @@ impl KyotoEndpoint {
         birthday: &KyotoBirthday,
         resync: Option<u32>,
         rescan: Option<HashCheckpoint>,
-    ) -> (ScanType, HashCheckpoint, Option<AnchorTarget>) {
+    ) -> (ScanKind, HashCheckpoint, Option<AnchorTarget>) {
         let tip = wallet.latest_checkpoint();
         if tip.height() > 0 {
             let resync_at = resync.map(|depth| {
@@ -1066,15 +967,9 @@ impl KyotoEndpoint {
             let (scan, start) = match restart {
                 None => {
                     let cp = sync_tree_start(&tip);
-                    (ScanType::Sync, HashCheckpoint::new(cp.height(), cp.hash()))
+                    (ScanKind::Sync, HashCheckpoint::new(cp.height(), cp.hash()))
                 }
-                Some(checkpoint) => {
-                    let scan = ScanType::Recovery {
-                        used_script_index: wallet.spk_index().lookahead(),
-                        checkpoint,
-                    };
-                    (scan, checkpoint)
-                }
+                Some(checkpoint) => (ScanKind::Recovery(checkpoint), checkpoint),
             };
             // A synced wallet without an anchor - one from before the per-wallet anchor
             // existed, or one whose anchor reorged out and was cleared - resolves one
@@ -1098,11 +993,7 @@ impl KyotoEndpoint {
                 "kyoto recovery scan start (recorded birthday anchor)"
             );
             let checkpoint = HashCheckpoint::new(height, hash);
-            let scan = ScanType::Recovery {
-                used_script_index: wallet.spk_index().lookahead(),
-                checkpoint,
-            };
-            return (scan, checkpoint, None);
+            return (ScanKind::Recovery(checkpoint), checkpoint, None);
         }
         let floor = recovery_floor(self.network, birthday.height);
         let target = resolution_target(floor.height, birthday);
@@ -1112,15 +1003,23 @@ impl KyotoEndpoint {
             resolving = target.is_some(),
             "kyoto recovery scan start"
         );
-        let scan = ScanType::Recovery {
-            used_script_index: wallet.spk_index().lookahead(),
-            checkpoint: floor,
-        };
-        (scan, floor, target)
+        (ScanKind::Recovery(floor), floor, target)
     }
 }
 
-/// How many checkpoints back from the wallet's tip bdk_kyoto anchors a [`ScanType::Sync`]
+/// How a connection scans: the two of bdk_kyoto's sync configurations rose builds a client
+/// with. Both match filters against the wallet's whole script set ([`ScriptWatch`]); they
+/// differ only in where the header tree starts.
+#[derive(Clone, Copy, Debug)]
+pub enum ScanKind {
+    /// Resume from the wallet's own checkpoint chain, which bdk_kyoto walks back a reorg
+    /// margin itself ([`sync_tree_start`]).
+    Sync,
+    /// Scan from this checkpoint: a first sync, a rescan, or a resync.
+    Recovery(HashCheckpoint),
+}
+
+/// How many checkpoints back from the wallet's tip bdk_kyoto anchors a [`ScanKind::Sync`]
 /// header tree (its `IMPOSSIBLE_REORG_DEPTH`; `walk_back_max_reorg` is not exported, so
 /// [`sync_tree_start`] replicates it). Below that height the tree holds no header.
 const SYNC_WALK_BACK_CHECKPOINTS: usize = 7;
@@ -1375,28 +1274,43 @@ pub struct KyotoConn {
 /// Where the light client's filter download stands, from `bip157`'s progress reports: the
 /// one measure of a first scan's advance before its update lands (the update is one
 /// sync-to-tip, so the wallet's own checkpoint does not move until then).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KyotoProgress {
-    /// `bip157`'s weighted fraction of the header tree's filter headers and filters
-    /// downloaded and checked (filters weigh three times a filter header). `NaN` before the
-    /// tree has a length, which [`Self::scanned_through`] treats as nothing done.
-    pub fraction: f32,
-    /// The node's header chain height: the catch-up's target.
+    /// The height of the last filter the node handed over to be checked, `None` before
+    /// the first.
+    pub filter_height: Option<u32>,
+    /// The node's header chain height: the catch-up's target. Raised by any height a
+    /// report names, since the reports travel a lossy channel and a filter is never above
+    /// the chain; a new chain height (a reorg's included) replaces it.
     pub chain_height: u32,
 }
 
 impl KyotoProgress {
-    /// The height the scan has reached, estimated from the fraction over the tree from
-    /// `from` (the tree start) to the chain height - an estimate, since the fraction weighs
-    /// filters over filter headers, never above the chain height.
-    pub fn scanned_through(&self, from: u32) -> u32 {
-        let span = self.chain_height.saturating_sub(from) as f64;
-        let fraction = f64::from(self.fraction);
-        if !fraction.is_finite() {
-            return from;
+    /// This progress with one more report folded in.
+    fn with(self, info: &Info) -> Self {
+        match *info {
+            Info::NewChainHeight(height) => Self {
+                chain_height: height,
+                ..self
+            },
+            Info::CFHeadersAdded(height) => Self {
+                chain_height: self.chain_height.max(height),
+                ..self
+            },
+            Info::FilterAdded(height) => Self {
+                filter_height: Some(height),
+                chain_height: self.chain_height.max(height),
+            },
+            _ => self,
         }
-        let done = (span * fraction.clamp(0.0, 1.0)).floor() as u32;
-        from.saturating_add(done).min(self.chain_height)
+    }
+
+    /// The height the scan has reached on a tree that starts at `from`: the last filter
+    /// handed over, never below `from` nor above the chain height.
+    pub fn scanned_through(&self, from: u32) -> u32 {
+        self.filter_height
+            .map_or(from, |height| height.max(from))
+            .min(self.chain_height.max(from))
     }
 }
 
@@ -1459,21 +1373,15 @@ impl KyotoConn {
         }
     }
 
-    /// After the actor applied an update from this connection: the checkpoint to rebuild
-    /// the client from with a wider script set, or `None` when the scan is complete - see
-    /// [`ScriptWatch::rescan_from`]. Run before [`Self::extend_watch`] for the same update:
-    /// the update's blocks were matched against the set as it stood.
-    pub fn rescan_from(
-        &self,
-        wallet: &Wallet,
-        last_active: &BTreeMap<KeychainKind, u32>,
-        revealed_before: &BTreeMap<KeychainKind, u32>,
-    ) -> Option<HashCheckpoint> {
-        self.watch.rescan_from(wallet, last_active, revealed_before)
+    /// After the actor applied an update from this connection and [`Self::extend_watch`]ed
+    /// the set by it: the checkpoint to rebuild the client from so it watches the wallet's
+    /// own reveals, or `None` while the set covers them - see [`ScriptWatch::rescan_from`].
+    pub fn rescan_from(&self, wallet: &Wallet) -> Option<HashCheckpoint> {
+        self.watch.rescan_from(wallet)
     }
 
-    /// Widen the watched set the way bdk_kyoto does after delivering an update whose
-    /// `last_active_indices` these were (see [`ScriptWatch::extend`]).
+    /// Widen the watched set the way bdk_kyoto widened its own while building an update
+    /// whose `last_active_indices` these were (see [`ScriptWatch::extend`]).
     pub fn extend_watch(&mut self, last_active: &BTreeMap<KeychainKind, u32>, lookahead: u32) {
         self.watch.extend(last_active, lookahead);
     }
@@ -1981,32 +1889,53 @@ impl Drop for KyotoConn {
 
 #[cfg(test)]
 mod tests {
-    /// The catch-up height `KyotoProgress` reports: the fraction over the tree, floored,
-    /// never above the chain height, and nothing done for a fraction the tree cannot give
-    /// yet (`0/0`).
+    /// The catch-up height `KyotoProgress` reports: the last filter handed over, never
+    /// below the tree's start nor above the chain, whichever report arrived (the channel
+    /// drops reports when full), and a new chain height replaces a higher one (a reorg).
     #[test]
-    fn kyoto_progress_estimates_the_scanned_height_over_the_tree() {
+    fn kyoto_progress_follows_the_filter_reports() {
         use super::KyotoProgress;
-        let at = |fraction: f32| KyotoProgress {
-            fraction,
-            chain_height: 1_100,
-        };
-        assert_eq!(at(0.0).scanned_through(1_000), 1_000);
-        assert_eq!(at(0.5).scanned_through(1_000), 1_050);
-        assert_eq!(at(1.0).scanned_through(1_000), 1_100);
-        assert_eq!(at(1.5).scanned_through(1_000), 1_100, "clamped");
-        assert_eq!(at(f32::NAN).scanned_through(1_000), 1_000, "no length yet");
+        let start = KyotoProgress::default();
+        assert_eq!(start.scanned_through(1_000), 1_000, "nothing reported yet");
+        let headers = start.with(&Info::NewChainHeight(1_100));
+        assert_eq!(headers.scanned_through(1_000), 1_000, "no filter yet");
+        let half = headers.with(&Info::FilterAdded(1_050));
+        assert_eq!(half.scanned_through(1_000), 1_050);
+        assert_eq!(half.chain_height, 1_100);
+        // A filter report past a chain height the channel dropped raises it.
+        let past = half.with(&Info::FilterAdded(1_120));
         assert_eq!(
-            at(0.5).scanned_through(1_200),
-            1_100,
-            "a start above the reported height (a stale report) never exceeds the tip"
+            (past.scanned_through(1_000), past.chain_height),
+            (1_120, 1_120)
+        );
+        assert_eq!(
+            past.with(&Info::CFHeadersAdded(1_130)).chain_height,
+            1_130,
+            "filter headers run ahead of the filters"
+        );
+        // A reorg to a shorter chain: the new height stands, and the scan never reads
+        // above it.
+        let reorged = past.with(&Info::NewChainHeight(1_110));
+        assert_eq!(
+            (reorged.scanned_through(1_000), reorged.chain_height),
+            (1_110, 1_110)
+        );
+        assert_eq!(
+            half.scanned_through(1_200),
+            1_200,
+            "a start above the reports (a stale report) is where the scan stands"
+        );
+        assert_eq!(
+            half.with(&Info::ConnectionsMet),
+            half,
+            "other reports move nothing"
         );
     }
 
     use super::*;
 
     fn endpoint(network: BitcoinNetwork, peers: Vec<(IpAddr, Option<u16>)>) -> KyotoEndpoint {
-        KyotoEndpoint::new(network, peers, PathBuf::from("/tmp/rose-kyoto-test"))
+        KyotoEndpoint::new(network, peers)
     }
 
     #[test]
@@ -2387,7 +2316,7 @@ mod tests {
         let (scan, tree_start, target) =
             endpoint.scan_plan(&wallet, &birthday(150_000), None, None);
         match scan {
-            ScanType::Recovery { checkpoint, .. } => {
+            ScanKind::Recovery(checkpoint) => {
                 assert_eq!(checkpoint.height, BTC_KYOTO_SCAN_FLOOR_TESTNET4.height)
             }
             other => panic!("expected a recovery scan, got {other:?}"),
@@ -2405,7 +2334,7 @@ mod tests {
         };
         let (scan, tree_start, target) = endpoint.scan_plan(&wallet, &anchored, None, None);
         match scan {
-            ScanType::Recovery { checkpoint, .. } => assert_eq!(checkpoint.height, 150_000),
+            ScanKind::Recovery(checkpoint) => assert_eq!(checkpoint.height, 150_000),
             other => panic!("expected a recovery scan, got {other:?}"),
         }
         assert_eq!(tree_start.height, 150_000);
@@ -2632,19 +2561,13 @@ mod tests {
         };
 
         let (scan, _, target) = endpoint.scan_plan(&wallet, &anchored, None, None);
-        assert!(matches!(scan, ScanType::Sync), "{scan:?}");
+        assert!(matches!(scan, ScanKind::Sync), "{scan:?}");
         assert_eq!(target, None);
 
         let (scan, tree_start, target) = endpoint.scan_plan(&wallet, &anchored, Some(15), None);
         match scan {
-            ScanType::Recovery {
-                used_script_index,
-                checkpoint,
-            } => {
+            ScanKind::Recovery(checkpoint) => {
                 assert_eq!((checkpoint.height, checkpoint.hash), (160_000, hash(1)));
-                // The wallet's own lookahead, the one knob: BDK's default here.
-                assert_eq!(used_script_index, wallet.spk_index().lookahead());
-                assert_eq!(used_script_index, 25);
             }
             other => panic!("expected a recovery scan, got {other:?}"),
         }
@@ -2653,196 +2576,104 @@ mod tests {
 
         let (scan, _, _) = endpoint.scan_plan(&wallet, &anchored, Some(u32::MAX), None);
         match scan {
-            ScanType::Recovery { checkpoint, .. } => {
+            ScanKind::Recovery(checkpoint) => {
                 assert_eq!((checkpoint.height, checkpoint.hash), (150_000, hash(7)))
             }
             other => panic!("expected a recovery scan, got {other:?}"),
         }
     }
 
-    /// bdk_kyoto's set is `last_revealed + N` scripts from index 0 (a fresh wallet and one
-    /// with index 0 revealed watch the same N), `N` the `used_script_index` of a recovery
-    /// scan or the lookahead of a `Sync` - and rose passes the lookahead as both. The same
-    /// formula measures the window the wallet has walked to, so a fresh `Sync` connection
-    /// over a quiet wallet is complete as is.
+    /// The set is what the wallet's index holds: `lookahead` scripts for a keychain with
+    /// nothing revealed, through `last_revealed + lookahead` once something is, which is
+    /// what bdk_kyoto 0.19 matches (`all_spks`) and grows by inside a pass.
     #[test]
-    fn the_watched_window_follows_bdk_kyoto() {
-        assert_eq!(watched_through(None, 100), 99);
-        assert_eq!(watched_through(Some(0), 100), 99);
-        assert_eq!(watched_through(Some(119), 100), 218);
-        assert_eq!(watched_through(None, 25), 24);
-        assert_eq!(watched_through(Some(5), 25), 29);
-        // The reveal that first puts an index past the set in the window: `watched + 2 -
-        // lookahead` (its window ends at `index + lookahead - 1`), and index 0 when the
-        // whole set is within one lookahead of it.
-        assert_eq!(first_reveal_past(99, 25), 76);
-        assert_eq!(watched_through(Some(76), 25), 100);
-        assert_eq!(watched_through(Some(75), 25), 99);
-        assert_eq!(first_reveal_past(24, 25), 1);
-        assert_eq!(first_reveal_past(10, 25), 0);
+    fn the_watched_set_is_the_wallets_stored_scripts() {
+        let mut wallet = watch_wallet(25);
+        let start = HashCheckpoint::new(0, wallet.latest_checkpoint().hash());
+        let fresh = ScriptWatch::new(&wallet, start);
+        assert_eq!(
+            fresh.watched,
+            BTreeMap::from([(KeychainKind::External, 24), (KeychainKind::Internal, 24)])
+        );
+        assert_eq!(
+            fresh.rescan_from(&wallet),
+            None,
+            "a fresh wallet is covered"
+        );
+        wallet
+            .reveal_addresses_to(KeychainKind::External, 119)
+            .for_each(drop);
+        let built = ScriptWatch::new(&wallet, start);
+        assert_eq!(built.watched[&KeychainKind::External], 144);
+        assert_eq!(built.watched[&KeychainKind::Internal], 24);
+        assert_eq!(built.rescan_from(&wallet), None);
     }
 
-    /// The failing restore's shape, with the 100-script recovery set rose passed at the time (the
-    /// arithmetic is bdk_kyoto's and holds for any N; today N is the lookahead): the scan
-    /// watches indexes 0..=99 per keychain; once the blocks it fetched reveal through 119,
-    /// the window runs to 143, so the scan is not complete, and the rescan starts below
-    /// the first block that paid index 76 or above. A scan that reveals nothing past its
-    /// set is.
-    #[test]
-    fn a_recovery_scan_that_reveals_past_its_set_rescans_from_the_first_unwatched_reveal() {
+    fn watch_wallet(lookahead: u32) -> Wallet {
         use crate::btc::keys::{tests::bip84_seed, AccountKeys};
-        use bdk_wallet::chain::BlockId;
         let keys = AccountKeys::from_seed(&bip84_seed(), BitcoinNetwork::Regtest).unwrap();
-        let mut wallet = Wallet::create(
+        Wallet::create(
             keys.descriptor(KeychainKind::External),
             keys.descriptor(KeychainKind::Internal),
         )
         .network(keys.network)
-        .lookahead(25)
+        .lookahead(lookahead)
         .create_wallet_no_persist()
-        .unwrap();
-        let start = HashCheckpoint::new(0, wallet.latest_checkpoint().hash());
-        let recovery = ScanType::Recovery {
-            used_script_index: 100,
-            checkpoint: start,
-        };
-        let watch = ScriptWatch::new(&wallet, recovery, start);
-        assert_eq!(
-            watch.watched,
-            BTreeMap::from([(KeychainKind::External, 99), (KeychainKind::Internal, 99)])
-        );
-        let sync = ScriptWatch::new(&wallet, ScanType::Sync, start);
-        assert_eq!(
-            sync.watched,
-            BTreeMap::from([(KeychainKind::External, 24), (KeychainKind::Internal, 24)])
-        );
-        // Nothing revealed: complete.
-        let none = BTreeMap::new();
-        assert_eq!(watch.rescan_from(&wallet, &none, &none), None);
+        .unwrap()
+    }
 
-        // Three blocks pay the external keychain: 0..=59 at height 10, 60..=119 at 20 (the
-        // set had 60..=99, so the block was fetched and the cascade revealed through 119),
-        // and the one at 30 the scan never fetched.
-        let mut chain = wallet.latest_checkpoint();
-        let mut tx_update = bdk_wallet::chain::TxUpdate::default();
-        for (height, indexes) in [(10u32, 0u32..60), (20, 60..120)] {
-            let block = BlockId {
-                height,
-                hash: hash(height as u8),
-            };
-            chain = chain.insert(block);
-            let tx = Transaction {
-                version: bdk_wallet::bitcoin::transaction::Version::TWO,
-                lock_time: bdk_wallet::bitcoin::absolute::LockTime::ZERO,
-                input: vec![],
-                output: indexes
-                    .map(|i| bdk_wallet::bitcoin::TxOut {
-                        value: bdk_wallet::bitcoin::Amount::from_sat(1_000),
-                        script_pubkey: wallet
-                            .peek_address(KeychainKind::External, i)
-                            .script_pubkey(),
-                    })
-                    .collect(),
-            };
-            let txid = tx.compute_txid();
-            tx_update.txs.push(Arc::new(tx));
-            tx_update.anchors.insert((
-                bdk_wallet::chain::ConfirmationBlockTime {
-                    block_id: block,
-                    confirmation_time: 0,
-                },
-                txid,
-            ));
-        }
-        chain = chain.insert(BlockId {
-            height: 30,
-            hash: hash(30),
-        });
+    /// The light client finds what pays its set by itself, growing the set inside the pass,
+    /// so a payment an update delivers rebuilds nothing, however far it carried the window;
+    /// the wallet's own reveals (`getnewaddress`, change) are what the client cannot see,
+    /// and they rebuild it from the connection's start once they carry the window more
+    /// than half a lookahead past the set, or hand out an address past it.
+    #[test]
+    fn only_the_wallets_own_reveals_past_the_slack_rebuild_the_client() {
+        let mut wallet = watch_wallet(25);
+        let start = HashCheckpoint::new(10, hash(10));
+        let mut live = ScriptWatch::new(&wallet, start);
+        assert_eq!(live.slack, 12);
+        assert_eq!(live.watched[&KeychainKind::External], 24);
+
+        // An update that found payments through index 119 (the client discovered them one
+        // lookahead at a time): the wallet reveals through it, and so did the client.
+        let found = BTreeMap::from([(KeychainKind::External, 119)]);
         wallet
-            .apply_update(Update {
-                chain: Some(chain),
-                tx_update,
-                last_active_indices: BTreeMap::from([(KeychainKind::External, 119)]),
-            })
-            .unwrap();
+            .reveal_addresses_to(KeychainKind::External, 119)
+            .for_each(drop);
+        live.extend(&found, 25);
+        assert_eq!(live.watched[&KeychainKind::External], 144);
         assert_eq!(
-            wallet
-                .spk_index()
-                .last_revealed_index(KeychainKind::External),
-            Some(119)
+            live.rescan_from(&wallet),
+            None,
+            "a discovery rebuilds nothing"
         );
-        // Nothing was revealed before the update: every payment it found is a discovery.
-        let paid = BTreeMap::from([(KeychainKind::External, 119)]);
-        let rescan = watch
-            .rescan_from(&wallet, &paid, &none)
-            .expect("a window to 143 reaches past 99");
-        // Below height 20, on the wallet's own chain: its checkpoint at 10.
-        assert_eq!((rescan.height, rescan.hash), (10, hash(10)));
-
-        // The next connection watches through 119 + 100 - 1 and finds nothing more: done.
-        let wider = ScriptWatch::new(&wallet, recovery, rescan);
-        assert_eq!(wider.watched[&KeychainKind::External], 218);
-        assert_eq!(wider.rescan_from(&wallet, &paid, &none), None);
-
-        // A `Sync` connection built at 119 watches through 143 - complete as it stands -
-        // and, extended by an update that used index 130, through 154. The slack is half
-        // the lookahead, 12 here, on every connection.
-        let mut live = ScriptWatch::new(&wallet, ScanType::Sync, rescan);
-        assert_eq!((watch.slack, live.slack), (12, 12));
-        assert_eq!(live.watched[&KeychainKind::External], 143);
-        let before = BTreeMap::from([(KeychainKind::External, 119)]);
-        assert_eq!(live.rescan_from(&wallet, &paid, &before), None);
-        live.extend(&BTreeMap::from([(KeychainKind::External, 130)]), 25);
-        assert_eq!(live.watched[&KeychainKind::External], 154);
         live.extend(&BTreeMap::from([(KeychainKind::External, 100)]), 25);
-        assert_eq!(live.watched[&KeychainKind::External], 154, "never narrows");
-        // A discovery gets no slack: a payment found at 140, past the 119 revealed before
-        // the update, puts the window at 164, past 154, and the blocks already passed may
-        // hold more like it.
-        let at_140 = BTreeMap::from([(KeychainKind::External, 140)]);
-        assert!(
-            live.rescan_from(&wallet, &at_140, &before).is_some(),
-            "a discovery past the set rebuilds at once"
-        );
-        assert_eq!(
-            live.rescan_from(
-                &wallet,
-                &BTreeMap::from([(KeychainKind::External, 130)]),
-                &before
-            ),
-            None,
-            "130 + 24 is within 154"
-        );
-        // Reveals from `getnewaddress` alone walk the window past the set at 131 (131 +
-        // 24 = 155), and up to the slack beyond it at 142 (166 = 154 + 12): no rebuild
-        // yet, and every address handed out so far is still within the set.
-        for _ in 120..=142 {
-            wallet.reveal_next_address(KeychainKind::External);
-        }
-        assert_eq!(
-            live.rescan_from(&wallet, &none, &none),
-            None,
-            "142 + 24 is within the set plus its slack"
-        );
-        assert!(142 <= live.watched[&KeychainKind::External]);
-        // The same payment at 140 is no discovery once 140 was handed out before the
-        // update: a deposit to an issued address moves nothing the slack does not cover.
-        let handed_out = BTreeMap::from([(KeychainKind::External, 142)]);
-        assert_eq!(
-            live.rescan_from(&wallet, &at_140, &handed_out),
-            None,
-            "a payment to a handed-out address is not a discovery"
-        );
-        // The reveal past the slack: a rescan with no block to start below, so from the
-        // connection's own start.
+        assert_eq!(live.watched[&KeychainKind::External], 144, "never narrows");
+
+        // `getnewaddress` through 131: the wallet's set reaches 156, within 144 + 12.
+        wallet
+            .reveal_addresses_to(KeychainKind::External, 131)
+            .for_each(drop);
+        assert_eq!(live.rescan_from(&wallet), None, "within the slack");
+        // One more: 157 is past it. The rescan starts where the connection did, and the
+        // address that triggers it is itself still watched.
         wallet.reveal_next_address(KeychainKind::External);
-        let from_start = live
-            .rescan_from(&wallet, &none, &none)
-            .expect("143 + 24 reaches past 154 + 12");
-        assert_eq!((from_start.height, from_start.hash), (10, hash(10)));
-        assert!(
-            143 <= live.watched[&KeychainKind::External],
-            "the address that triggers the rebuild is itself still watched"
-        );
+        let from = live
+            .rescan_from(&wallet)
+            .expect("132 + 25 reaches past 144 + 12");
+        assert_eq!((from.height, from.hash), (10, hash(10)));
+        assert!(132 <= live.watched[&KeychainKind::External]);
+
+        // Change works the same, keychain by keychain: a send's change past the set of a
+        // keychain the client never saw used rebuilds it too.
+        let quiet = ScriptWatch::new(&wallet, start);
+        assert_eq!(quiet.rescan_from(&wallet), None);
+        wallet
+            .reveal_addresses_to(KeychainKind::Internal, 11)
+            .for_each(drop);
+        assert_eq!(quiet.rescan_from(&wallet), None, "36 is within 24 + 12");
+        wallet.reveal_next_address(KeychainKind::Internal);
+        assert!(quiet.rescan_from(&wallet).is_some(), "37 is not");
     }
 }

@@ -18,12 +18,10 @@
 //!
 //! The second test pins the other half of a restore over kyoto: a wallet paid
 //! at 140 *consecutive* addresses - no gap at all - restored at the default lookahead. A
-//! recovery scan hands the light client a fixed script set at start (`lookahead` past the
-//! last revealed index) and never rescans the blocks it has passed, so the restore used to
-//! stop at the end of that set and report synced; now the actor notices the reveals
-//! walking past the watched set, rebuilds the client from the first block that could hold
-//! a missed payment with the set the index now gives, and repeats until a pass reveals
-//! nothing new - six passes here, one per lookahead of history.
+//! light client that matched a script set fixed at start (`lookahead` past the last
+//! revealed index) would stop at the end of that set and report synced, as the restore
+//! once did; the light client now grows its set inside the pass, a lookahead past each
+//! index a block it fetched paid, so one pass recovers the whole history.
 //!
 //! Skips cleanly without a bitcoind (`BITCOIND_BIN` or PATH) or a rose built without the
 //! `bitcoin` feature - the same two probes as `regtest_btc.rs`.
@@ -113,12 +111,10 @@ async fn btc_restore_over_kyoto_discovers_used_addresses_past_the_recovery_set()
     let phrase_file = dir.path().join("phrase.txt");
     std::fs::write(&phrase_file, format!("{mnemonic}\n")).unwrap();
 
-    // 2. Restored over kyoto at the default lookahead. The first recovery scan watches
-    //    indexes 0..=24 and the blocks it fetches reveal through 39; the block paying
-    //    40..=59 matched no filter. The actor rescans from below the first block that
-    //    paid an index whose reveal put an unwatched one in the window, with the set the
-    //    index now gives, and repeats - each pass a lookahead further - until one reveals
-    //    nothing new.
+    // 2. Restored over kyoto at the default lookahead. The recovery scan starts out
+    //    watching indexes 0..=24; each block it fetches reveals the indexes it paid and
+    //    extends the set a lookahead past them before the next filter is checked, so the
+    //    block paying 40..=59 matches, and so on to the end of the history.
     let mut rose = RoseBtc::prepare_full(
         dir.path().join("restore-kyoto"),
         BtcBackend::Kyoto,
@@ -156,8 +152,8 @@ async fn btc_restore_over_kyoto_discovers_used_addresses_past_the_recovery_set()
         json!(USED as u64 + 25),
         "the range end is the next index plus the default lookahead: {descriptors}"
     );
-    // Once a pass has revealed nothing past its set, the wallet is ready.
-    rose.wait_readyz(200, "the discovery loop completed").await;
+    // The pass reached the tip with every payment found: the wallet is ready.
+    rose.wait_readyz(200, "the recovery scan completed").await;
 }
 
 async fn lookahead_flow(restore_backend: BtcBackend) {

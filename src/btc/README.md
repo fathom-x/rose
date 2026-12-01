@@ -45,53 +45,41 @@ before restoring (the engine applies it at every load); `regtest_btc_lookahead.r
 both halves. The Zcash side's knob is `[pools] transparent_gap_limit`.
 
 The gap is the only ceiling. Over bitcoind every output of every block meets the index, so
-a history of any length restores. Over kyoto the light client matches filters against a
-script set fixed when it is built - `lookahead` per keychain past the last revealed index,
-from index 0, widened after each delivered update but never over the blocks already
-passed - so a restore used to stop at about index 100 of a wallet paid at consecutive
-addresses (the fixed 100-script recovery set rose passed then), and report synced with the
-rest of the funds missing. The
-actor now keeps a `ScriptWatch` per connection: the highest index the client watches per
-keychain, tracked exactly as bdk_kyoto builds and widens its set. After every applied
-update it asks whether the set bdk_kyoto would build for the index as it now stands
-(`last_revealed + lookahead` scripts) reaches past that; if so the scan is not complete,
-and the client is rebuilt as a recovery scan from the wallet's checkpoint just below the
-earliest block that could hold a payment the set missed (the first block that paid an
-index whose reveal put an unwatched one in the window; the scan's own start when the
-reveals came from `getnewaddress`), with the set the index now gives, until a pass reveals
-nothing past its set - as many passes as the history is lookaheads long, so a wider
-`lookahead` or an `initial_scan` floor means fewer. The pending checkpoint is persisted (`Persister::save_rescan`) so a restart
-mid-loop resumes it, and the wallet reports `Syncing` while one is pending. The same
-check covers the steady state: addresses `getnewaddress` reveals past the set a running
-connection watches (bdk_kyoto's copy of the index never sees them) trigger the same
-rebuild on the next update. It is measured by bdk_kyoto's own formula on purpose: that
-set ends one index short of the window the wallet attributes within, so held to the
-wallet's window every fresh connection would rebuild once for nothing; until upstream
-watches that last index, the gap a kyoto wallet bridges is one address narrower than its
-lookahead. The second test in `regtest_btc_lookahead.rs` restores a 140-address history
+a history of any length restores. Over kyoto the light client matches filters against its
+own copy of the wallet's index, taken when the client is built: every script it holds,
+`lookahead` per keychain past the last revealed index, from index 0. Since bdk_kyoto 0.19
+that copy grows inside the pass: a block that pays one of its scripts reveals the index and
+adds the lookahead past it before the next filter is checked, so a restore discovers until
+the gap in one pass, as Core's does. (Before it, the set was fixed for the pass and widened
+only after each delivered update, never over the blocks already passed, and rose rebuilt
+the client from below the first block that could hold a missed payment until a pass
+revealed nothing past its set: as many passes as the history was lookaheads long. bdk_kyoto
+also re-derived the whole set from the descriptor on every update, an EC multiplication per
+script: about 5 s per block at a lookahead of 50,000. It now reads the scripts the index
+already holds.) The second test in `regtest_btc_lookahead.rs` restores a 140-address history
 over kyoto at the default.
 
-What moved the window decides how soon the client is rebuilt. A discovery - a payment the
-pass found at an index the wallet had not revealed before the update, the way a restore
-finds its history - whose window reaches past the set rebuilds it at once, since the
-blocks already passed may hold more payments the set could not match: that is what makes
-a restore discover until the gap. A reveal by `getnewaddress`, or a change address a send
-takes, and a payment to an address so handed out, get half a lookahead of slack: held exactly to the
-window, a wallet handing out an address per deposit rebuilt the client, and its whole
-script set, on nearly every block (5 s per block at a lookahead of 50,000 for the
-rebuild alone), so the client is rebuilt only once reveals alone have carried the window
-more than `lookahead / 2` past the set. Every address the wallet handed out stays within
-the set meanwhile, since the set reaches `lookahead - 1` past the index revealed when the
-connection was built, and a handed-out address past the set rebuilds at once regardless;
-what waits for the rebuild is a payment to an index nobody has handed out yet (derived
-elsewhere from the xpub), which the rebuild's recovery scan from the connection's start
-then finds.
+What the copy never sees are the wallet's own reveals after the build: addresses
+`getnewaddress` hands out, and change a send takes. The actor keeps a `ScriptWatch` per
+connection, the highest index the client watches per keychain, widened after each update
+by what the client found. After every applied update it asks whether the scripts the
+wallet's index holds reach more than half a lookahead past that set; if so the client is
+rebuilt, as a recovery scan from the connection's own start (a payment to an address the
+set lacks could sit anywhere in the band it scanned), with the index as it now stands. The
+pending checkpoint is persisted (`Persister::save_rescan`) so a restart resumes it, and the
+wallet reports `Syncing` while one is pending. Held exactly to the window, a wallet handing
+out an address per deposit rebuilt the client on nearly every block; with the slack, every
+address the wallet handed out stays within the set meanwhile, since the set reaches
+`lookahead` past the index revealed when the connection was built while the rebuild comes
+after `lookahead / 2` reveals at the latest. What waits for the rebuild is a payment to an
+index nobody has handed out yet (derived elsewhere from the xpub), which the rebuild's
+recovery scan then finds.
 
 **The floor: `[wallets.<name>] initial_scan`** (default 0), the counterpart of the Zcash
 side's `transparent_initial_scan`. External indexes `0..N` are revealed once at spawn
 (persisted, so the cursor continues past `N`), which makes a restore watch a pre-issued
 address set from its first pass - every gap inside it bridged, and over kyoto the whole
-floor in the first recovery set, since bdk_kyoto builds it from the last revealed index -
+floor in the first recovery set, since bdk_kyoto builds it from the wallet's index -
 while `lookahead` stays small. The two windows the Zcash side keeps apart exist here too:
 the **live window** is BDK's, `lookahead` past the last revealed index, and follows
 issuance; the **recovery horizon** is what a from-seed restore under the same configuration
@@ -187,8 +175,8 @@ birthday anchor instead of a moving floor.
 
 ### The first sync is all-or-nothing, which is why the scan floor exists
 
-`bip157` 0.6.x **persists nothing**. `Builder::data_dir` takes a path and `node.rs`
-destructures it as `data_path: _`; even the peer-book writer is `#[allow(unused)]`. The only
+`bip157` **persists nothing** (0.7 removed `Builder::data_dir`, which 0.6 accepted and
+ignored). The only
 durable resume point is therefore the *wallet's* BDK checkpoint - and that advances only when
 an `Update` is applied, which kyoto emits only on reaching the tip. A first sync that does not
 finish in one run starts over from the beginning on the next.
@@ -203,7 +191,7 @@ local node at height 964388, for a wallet with `--birthday 964300`:
 | From SegWit activation | 254,784 | never finished; restarted from 483823 each run |
 | From the scan floor (960000) | 4,389 | completed, `Percent complete: 100` |
 
-After that first completion the wallet has a checkpoint, so restarts take `ScanType::Sync`
+After that first completion the wallet has a checkpoint, so restarts take `ScanKind::Sync`
 and fetch only the blocks since - `CFHeaders: (8/8)` on a verified restart. The missing header
 store then costs only a short header re-download per start.
 
@@ -237,16 +225,15 @@ rose handles it at its seam rather than patching the crate (`kyoto.rs`, module d
   tree from the wallet's checkpoint chain, whose tip carries no bits requirement, so the
   fork is accepted on the retry. The outage is honest while it lasts: `Down`, then
   `Syncing`, never `Ready`.
-- bdk_kyoto's `ScanType::Sync` starts that tree 7 blocks back, enough for a shallow fork.
+- A plain redial (`ScanKind::Sync`) starts that tree 7 blocks back, enough for a shallow fork.
   A deeper one (testnet reorgs run tens of blocks) would restart *on* the stale branch and
   fail again, so the actor counts consecutive header-sync failures and escalates: from the
-  second failure each redial is a `ScanType::Recovery` from an older checkpoint on the
+  second failure each redial is a `ScanKind::Recovery` from an older checkpoint on the
   wallet's own chain (`resync_depth`: 16, 64, 256... blocks below the tip;
   `resync_checkpoint` picks the wallet's checkpoint at or below that height), bottoming
   out at the first-scan start - the recorded birthday anchor, else the shipped floor. A
-  delivered update resets the count. The recovery scan watches the same script lookahead a
-  first scan does, a superset of `Sync`'s, so the rescanned band cannot miss an address
-  revealed since. **A reorg deeper than the anchor** is the one case the bottom does not
+  delivered update resets the count. Every scan watches the wallet's whole index, so the
+  rescanned band cannot miss an address revealed since. **A reorg deeper than the anchor** is the one case the bottom does not
   cover: the anchor's own block has left the chain, so every redial from it fails (a peer
   answers a locator it does not know from genesis, and the batch does not connect). A
   redial that already bottomed out at the anchor and failed again marks it suspect

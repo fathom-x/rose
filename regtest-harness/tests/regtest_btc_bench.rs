@@ -27,13 +27,13 @@
 //!   `ROSE_BENCH_BTC_RESTORE=0`.
 //!
 //! Both wallets run with `[wallets.btc] lookahead` set to cover every address the run
-//! will use (`ROSE_BENCH_BTC_LOOKAHEAD`, default the last step plus the bursts plus 100),
-//! because a kyoto recovery scan watches only the wallet's lookahead past what it has
-//! revealed (100 at least): at the default of 25 a restore of a wallet with more than
-//! about 125 used receive addresses stops short and reports itself synced (measured 138
-//! of 1490 outputs at 1000 receives). The live wallet carries the same lookahead so its
-//! per-block cost is the restorable configuration's. `ROSE_BENCH_BTC_LOOKAHEAD=default`
-//! leaves both at 25 to measure that shortfall.
+//! will use (`ROSE_BENCH_BTC_LOOKAHEAD`, default the last step plus the bursts plus 100):
+//! the configuration of a deposit wallet that must restore whatever gap its unpaid
+//! addresses left, whose per-block cost is what this measures. The run's own history has
+//! no gap (every address is paid in order), and the light client grows its script set as
+//! it finds payments, so a restore recovers it at any lookahead;
+//! `ROSE_BENCH_BTC_LOOKAHEAD=default` leaves both at 25 to measure the narrow
+//! configuration.
 //!
 //! What this does NOT measure: first-sync memory under a fast mainnet filter stream (the
 //! filter backlog bip157 queues unbounded): a regtest

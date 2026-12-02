@@ -529,6 +529,7 @@ pub(crate) fn resolve_wallet_entry(config: &AppConfig, wallet: &str) -> WalletEn
             lookahead: crate::config::DEFAULT_LOOKAHEAD,
             initial_scan: 0,
             allow_sends_without_mempool_view: false,
+            rebroadcast_received: false,
             spend_policy: Default::default(),
         })
 }
@@ -2496,6 +2497,7 @@ mod tests {
             lookahead: crate::btc::actor::DEFAULT_LOOKAHEAD,
             initial_scan: 0,
             allow_sends_without_mempool_view: false,
+            rebroadcast_received: false,
             spend_policy: Default::default(),
             sync_interval: std::time::Duration::from_secs(20),
             reconnect_base: std::time::Duration::from_secs(1),
@@ -2611,6 +2613,7 @@ mod tests {
             lookahead: crate::btc::actor::DEFAULT_LOOKAHEAD,
             initial_scan: 0,
             allow_sends_without_mempool_view: false,
+            rebroadcast_received: false,
             spend_policy: Default::default(),
             sync_interval: std::time::Duration::from_secs(20),
             reconnect_base: std::time::Duration::from_secs(1),
@@ -3619,6 +3622,7 @@ mod tests {
                 lookahead: crate::config::DEFAULT_LOOKAHEAD,
                 initial_scan: 0,
                 allow_sends_without_mempool_view: false,
+                rebroadcast_received: false,
                 spend_policy: Default::default(),
             },
         );
@@ -3642,6 +3646,7 @@ mod tests {
                 lookahead: crate::config::DEFAULT_LOOKAHEAD,
                 initial_scan: 0,
                 allow_sends_without_mempool_view: false,
+                rebroadcast_received: false,
                 spend_policy: Default::default(),
             },
         );
@@ -3696,6 +3701,7 @@ mod tests {
                     lookahead: crate::config::DEFAULT_LOOKAHEAD,
                     initial_scan: 0,
                     allow_sends_without_mempool_view: false,
+                    rebroadcast_received: false,
                     spend_policy: Default::default(),
                 },
             );

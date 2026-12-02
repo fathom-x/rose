@@ -350,6 +350,16 @@ impl ZebraClient {
             CallError::Transport(anyhow!("zebra rpc timed out after {REQUEST_TIMEOUT:?}"))
         })??;
 
+        // A refused credential is a fault of the connection, never the node's verdict on the
+        // request. Zebra answers a wrong or stale cookie with HTTP 401 and a JSON-RPC error
+        // envelope, which read as an RPC error would turn a broadcast into a "rejected"
+        // transaction. As a transport failure it drops the client, and the reconnect re-reads
+        // the cookie the node regenerated at its restart.
+        if status == hyper::StatusCode::UNAUTHORIZED || status == hyper::StatusCode::FORBIDDEN {
+            return Err(CallError::Transport(anyhow!(
+                "zebra rpc refused the credentials (HTTP {status})"
+            )));
+        }
         let envelope: Value = serde_json::from_slice(&body).map_err(|e| {
             CallError::Transport(anyhow!(
                 "zebra rpc returned non-JSON response (HTTP {status}): {e}"
@@ -2050,6 +2060,48 @@ mod tests {
             let outcome = src.broadcast_tx(vec![0xab; 8]).await.unwrap();
             assert!(!outcome.is_accepted());
             assert_ne!(outcome.error_code, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_is_a_transport_failure_not_a_rejection() {
+        // The answer zebra gives a request without valid credentials: HTTP 401 with a JSON-RPC
+        // error envelope. A broadcast that meets it must not read as the node refusing the tx.
+        async fn refuse() -> (axum::http::StatusCode, Json<Value>) {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "error": { "code": 401, "message": "unauthenticated method" },
+                    "id": null
+                })),
+            )
+        }
+        let app = Router::new().route("/", post(refuse));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = ZebraClient::new(
+            &addr.ip().to_string(),
+            addr.port(),
+            &creds(),
+            default_policy(),
+            None,
+        )
+        .unwrap();
+        match client
+            .call("sendrawtransaction", json!(["ab".repeat(8)]))
+            .await
+        {
+            Err(CallError::Transport(e)) => {
+                assert!(e.to_string().contains("401"), "{e}");
+            }
+            Err(CallError::Rpc { code, message }) => {
+                panic!("a 401 read as an RPC verdict: {code} {message}")
+            }
+            Ok(v) => panic!("a 401 read as success: {v}"),
         }
     }
 

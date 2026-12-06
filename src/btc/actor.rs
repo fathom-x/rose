@@ -5642,7 +5642,7 @@ fn replaced_by_own_send(wallet: &Wallet, tx: &Transaction) -> bool {
 /// is not already earlier. BDK keeps the later-seen of two conflicting unconfirmed
 /// transactions and breaks a tie by txid, so a replacement sighted in its original's
 /// second must not tie. See [`BtcActor::drop_superseded_sightings`].
-fn seen_after_conflicts(wallet: &Wallet, tx: &Transaction, seen: u64) -> u64 {
+pub(crate) fn seen_after_conflicts(wallet: &Wallet, tx: &Transaction, seen: u64) -> u64 {
     let txid = tx.compute_txid();
     let graph = wallet.tx_graph();
     tx.input

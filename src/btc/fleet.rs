@@ -7,9 +7,15 @@
 //! Each member is defined by a manifest, `<manifest_dir>/<name>.toml`, holding its account xpub
 //! and birthday (see [`BtcFleetManifest`]). A member is a plain `bdk_wallet::Wallet` built from
 //! the xpub's public descriptors. Every member lives in one actor ([`FleetActor`]) that holds
-//! one bitcoind connection: one block emitter, one mempool pass, one fee source. Each block is
-//! applied to every member it concerns; each mempool pass is offered to every member, and BDK
-//! keeps only what is relevant to each. The members' changesets go to one database
+//! one upstream connection. Over bitcoind that is one block emitter, one mempool pass and one
+//! fee source: each block is applied to every member it concerns, and each mempool pass is
+//! offered to every member, BDK keeping only what is relevant to each. Over kyoto it is one
+//! light client built with every member's wallet: it matches filters against the union of
+//! their scripts and delivers one update per member, and one `[mempool]` feed shows 0-conf
+//! payments. A walk below the tip delivers every [`FLEET_RELOAD_AFTER_BLOCKS`] blocks, after
+//! which the members reload and the client is rebuilt from their new tips, so a long walk
+//! never holds more than that many checkpoints per member. The members' changesets go to one
+//! database
 //! ([`FleetStore`]), thinned as they are written and again when they load, so neither the
 //! database nor a member's in-memory chain grows with every block seen.
 //!
@@ -18,14 +24,18 @@
 //! no manifest is an orphan, purged at start unless some manifest could not be read (a torn
 //! manifest must never cost its wallet's data).
 //!
-//! The fleet runs over bitcoind only; `AppConfig::resolve` refuses a kyoto `server` for it.
+//! Over kyoto a fresh member scans from the recovery floor below its birthday (the shipped
+//! per-day table, or the network's floor); unlike a configured wallet it resolves no birthday
+//! anchor. A member that reveals addresses past what the client watched is owed a rescan,
+//! recorded in the store until the rebuilt client completes it. Fee estimates come from the
+//! peer tier alone (`[fees] peer_median`), and a member does not relay `sendrawtransaction`.
 //!
 //! **Known limitation.** One connection serves every member, so a member admitted with a
 //! birthday far below the others' tip makes the connection walk from that birthday, and every
 //! member reports `syncing` until the walk reaches the tip. `createwallet` warns when a new
 //! member's birthday is more than [`DEEP_BIRTHDAY_WARN_BLOCKS`] below the fleet's tip.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,17 +51,21 @@ use tracing::{debug, info, info_span, warn, Instrument as _};
 
 use crate::backoff::Backoff;
 use crate::btc::actor::{
-    address_info, bitcoind_fee_estimate, get_transaction, received_by_address, since_block,
-    status_of, tx_history, unix_now, wallet_descriptors, BitcoindEmitter, BtcCommand, BtcConnState,
-    BtcSyncStatus, BtcWalletHandle, MempoolPass, ScanProgress, SendGateStatus, WalletReads,
-    COMMAND_BUFFER, DEFAULT_LOOKAHEAD, SYNC_BLOCKS_PER_PASS,
+    address_info, bitcoind_fee_estimate, get_transaction, received_by_address,
+    seen_after_conflicts, since_block, status_of, tx_history, unix_now, wallet_descriptors,
+    BitcoindEmitter, BtcCommand, BtcConnState, BtcSyncStatus, BtcWalletHandle, MempoolPass,
+    ScanProgress, SendGateStatus, WalletReads, COMMAND_BUFFER, DEFAULT_LOOKAHEAD,
+    SYNC_BLOCKS_PER_PASS,
 };
-use crate::btc::chain::{BitcoindEndpoint, BitcoindRpc, BroadcastError};
+use crate::btc::chain::{BitcoindRpc, BroadcastError, BtcEndpoint};
 use crate::btc::fleet_store::{
     chain_heights, has_wallet_content, thin_for_write, FleetStore, FLEET_DENSE_TIP_BLOCKS,
 };
 use crate::btc::keys::{self, AccountKeys};
+use crate::btc::kyoto::{KyotoFailure, KyotoFleetConn, ScanKind, ScriptWatch, SharedFeeSamples};
+use crate::btc::mempool_feed::{FeedEvent, MempoolFeed};
 use crate::coin::BitcoinNetwork;
+use crate::config::MempoolConfig;
 use crate::error::{codes, RpcError};
 use crate::manifest::SkippedManifest;
 use crate::wallet::{CoinWallet, WalletRegistry};
@@ -370,7 +384,10 @@ impl BtcFleet {
 /// What [`spawn`] needs.
 pub struct BtcFleetConfigRun {
     pub network: BitcoinNetwork,
-    pub endpoint: BitcoindEndpoint,
+    pub endpoint: BtcEndpoint,
+    /// `[mempool]`: the 0-conf feed a kyoto fleet runs (a bitcoind fleet reads its node's
+    /// mempool instead).
+    pub mempool: MempoolConfig,
     pub manifest_dir: PathBuf,
     pub store_dir: PathBuf,
     pub max_members: usize,
@@ -394,6 +411,7 @@ pub fn spawn(
     let BtcFleetConfigRun {
         network,
         endpoint,
+        mempool,
         manifest_dir,
         store_dir,
         max_members,
@@ -471,7 +489,7 @@ pub fn spawn(
         ),
         onboarding: tokio::sync::Mutex::new(()),
     });
-    let actor = FleetActor {
+    let mut actor = FleetActor {
         network,
         endpoint,
         upstream,
@@ -485,10 +503,16 @@ pub fn spawn(
         next_attempt: Instant::now(),
         reconnect_warned: false,
         sync_interval,
+        header_sync_failures: 0,
+        fee_samples: SharedFeeSamples::default(),
+        feed: None,
+        feed_held: HashSet::new(),
+        pending_evictions: HashMap::new(),
         tx,
         cmd_rx,
         shutdown,
     };
+    actor.start_feed(&mempool, reconnect_base, reconnect_max);
     let task = tokio::spawn(actor.run().instrument(info_span!("btc_fleet")));
     Ok((fleet, handles, task))
 }
@@ -509,6 +533,10 @@ struct Member {
     flushed_tip: u32,
     /// The tip at the member's last load (for [`FLEET_RELOAD_AFTER_BLOCKS`]).
     loaded_tip: u32,
+    /// A kyoto rescan this member is owed: its last update revealed addresses past the
+    /// scripts the light client watched, so the next client scans it from here. Persisted
+    /// until the rescan completes.
+    rescan_from: Option<bdk_kyoto::HashCheckpoint>,
 }
 
 impl Member {
@@ -537,6 +565,16 @@ impl Member {
             store.append(&[(id.as_str(), &staged)])?;
         }
         let tip = wallet.latest_checkpoint().height();
+        let rescan_from = match store.rescan(&id)? {
+            Some((height, hash)) => match hash.parse() {
+                Ok(hash) => Some(bdk_kyoto::HashCheckpoint::new(height, hash)),
+                Err(e) => {
+                    warn!(wallet = %manifest.name, "ignoring an unreadable pending rescan: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
         let (status_tx, _) = watch::channel(member_status(&wallet, BtcConnState::Down, None));
         Ok(Member {
             name: manifest.name.clone(),
@@ -548,6 +586,7 @@ impl Member {
             written,
             flushed_tip: tip,
             loaded_tip: tip,
+            rescan_from,
             wallet,
         })
     }
@@ -629,12 +668,19 @@ fn member_status(
     )
 }
 
-/// The fleet's live bitcoind connection.
-struct FleetConn {
-    rpc: BitcoindRpc,
-    /// `None` while the emitter is out on the mempool-pass thread.
-    emitter: Option<BitcoindEmitter>,
-    mempool: Option<std::sync::mpsc::Receiver<MempoolPass>>,
+/// The fleet's live connection to its upstream.
+enum FleetConn {
+    Bitcoind {
+        rpc: BitcoindRpc,
+        /// `None` while the emitter is out on the mempool-pass thread.
+        emitter: Option<BitcoindEmitter>,
+        mempool: Option<std::sync::mpsc::Receiver<MempoolPass>>,
+    },
+    Kyoto {
+        conn: KyotoFleetConn,
+        /// What the client matches filters against, per member (by index).
+        watches: Vec<ScriptWatch>,
+    },
 }
 
 /// How one pass ended.
@@ -649,7 +695,7 @@ enum PassResult {
 
 struct FleetActor {
     network: BitcoinNetwork,
-    endpoint: BitcoindEndpoint,
+    endpoint: BtcEndpoint,
     upstream: Option<String>,
     max_members: usize,
     members: Vec<Member>,
@@ -661,6 +707,17 @@ struct FleetActor {
     next_attempt: Instant,
     reconnect_warned: bool,
     sync_interval: Duration,
+    /// Consecutive header batches a kyoto client rejected: each redial restarts deeper
+    /// ([`crate::btc::kyoto::resync_depth`]).
+    header_sync_failures: u32,
+    /// Recent blocks' fee samples, for `estimatesmartfee` over kyoto.
+    fee_samples: SharedFeeSamples,
+    /// The `[mempool]` feed (kyoto only): 0-conf receives and evictions.
+    feed: Option<MempoolFeed>,
+    /// Transactions the feed last reported held by the mempool.
+    feed_held: HashSet<Txid>,
+    /// Transactions the feed reported gone, evicted at the next update unless it mined them.
+    pending_evictions: HashMap<Txid, u64>,
     /// The actor's own command sender, for the handles of members it admits.
     tx: mpsc::Sender<FleetCommand>,
     cmd_rx: mpsc::Receiver<FleetCommand>,
@@ -688,7 +745,8 @@ impl FleetActor {
             if closed || *self.shutdown.borrow() {
                 break;
             }
-            let worked = self.sync_step();
+            let fed = self.feed_step();
+            let worked = self.sync_step() || fed;
             if worked {
                 continue;
             }
@@ -700,8 +758,21 @@ impl FleetActor {
                     .max(Duration::from_millis(100))
             };
             // While the mempool pass is out, poll for its result at a short cadence.
-            let wait = if self.conn.as_ref().is_some_and(|c| c.mempool.is_some()) {
+            let wait = if matches!(
+                self.conn,
+                Some(FleetConn::Bitcoind {
+                    mempool: Some(_),
+                    ..
+                })
+            ) {
                 wait.min(Duration::from_millis(200))
+            } else {
+                wait
+            };
+            // A kyoto client delivers through a channel the pass polls; so does the feed.
+            let wait = if matches!(self.conn, Some(FleetConn::Kyoto { .. })) || self.feed.is_some()
+            {
+                wait.min(Duration::from_millis(250))
             } else {
                 wait
             };
@@ -769,8 +840,9 @@ impl FleetActor {
         );
         let fresh = member.fresh();
         self.members.push(member);
-        // A member with blocks to catch up needs the emitter restarted from its birthday.
-        if fresh {
+        // A member with blocks to catch up needs the emitter restarted from its birthday; a
+        // light client knows only the wallets it was built with, so it is rebuilt for any.
+        if fresh || matches!(self.endpoint, BtcEndpoint::Kyoto(_)) {
             self.drop_conn(false);
         }
         Ok(Admitted {
@@ -837,9 +909,33 @@ impl FleetActor {
                 conservative,
                 reply,
             } => {
-                let result = match &self.conn {
-                    Some(conn) => tokio::task::block_in_place(|| {
-                        bitcoind_fee_estimate(&conn.rpc, network, target, conservative)
+                let result = match &mut self.conn {
+                    Some(FleetConn::Kyoto { conn, .. }) => {
+                        // The peer-derived estimate (`[fees] peer_median`), off the actor:
+                        // it may wait on block downloads.
+                        conn.arm_fee_sampler(Arc::clone(&self.fee_samples), network);
+                        let requester = conn.requester();
+                        let samples = Arc::clone(&self.fee_samples);
+                        tokio::spawn(async move {
+                            let result = crate::btc::kyoto::estimate_fee_rate(
+                                requester, samples, network, target,
+                            )
+                            .await
+                            .map(|rate| {
+                                rate.map(|rate| {
+                                    (
+                                        rate.to_sat_per_kwu().saturating_mul(4),
+                                        crate::config::FeeSource::PeerMedian.as_str().to_string(),
+                                    )
+                                })
+                            })
+                            .map_err(|e| RpcError::new(codes::RPC_WALLET_ERROR, format!("{e:#}")));
+                            let _ = reply.send(result);
+                        });
+                        return;
+                    }
+                    Some(FleetConn::Bitcoind { rpc, .. }) => tokio::task::block_in_place(|| {
+                        bitcoind_fee_estimate(rpc, network, target, conservative)
                     })
                     .map(|rate| {
                         rate.map(|rate| {
@@ -898,11 +994,22 @@ impl FleetActor {
     /// fee at the caller's `maxfeerate`. Nothing is recorded; the next mempool pass shows the
     /// transaction to every member it concerns.
     fn broadcast(&mut self, hex: &str, max_fee_rate_sat_per_kvb: u64) -> Result<String, RpcError> {
-        let Some(conn) = &self.conn else {
-            return Err(RpcError::new(
-                codes::RPC_WALLET_ERROR,
-                "no connection to the upstream; retry once it is reachable",
-            ));
+        let rpc = match &self.conn {
+            Some(FleetConn::Bitcoind { rpc, .. }) => rpc,
+            Some(FleetConn::Kyoto { .. }) => {
+                return Err(RpcError::new(
+                    codes::RPC_WALLET_ERROR,
+                    "a Bitcoin fleet member over the kyoto light client does not relay \
+                     transactions: it has no node to check one against. Send it from the \
+                     spending wallet or a node",
+                ))
+            }
+            None => {
+                return Err(RpcError::new(
+                    codes::RPC_WALLET_ERROR,
+                    "no connection to the upstream; retry once it is reachable",
+                ))
+            }
         };
         let tx: Transaction = bdk_wallet::bitcoin::consensus::encode::deserialize_hex(hex)
             .map_err(|e| {
@@ -912,8 +1019,7 @@ impl FleetActor {
                 )
             })?;
         let result = tokio::task::block_in_place(|| {
-            conn.rpc
-                .broadcast_blocking(&tx, Some(max_fee_rate_sat_per_kvb))
+            rpc.broadcast_blocking(&tx, Some(max_fee_rate_sat_per_kvb))
         });
         match result {
             Ok(txid) => Ok(txid.to_string()),
@@ -932,7 +1038,13 @@ impl FleetActor {
     }
 
     fn connect(&mut self) -> bool {
-        let dialed = tokio::task::block_in_place(|| self.endpoint.connect_blocking());
+        if let BtcEndpoint::Kyoto(_) = &self.endpoint {
+            return self.connect_kyoto();
+        }
+        let BtcEndpoint::Bitcoind(endpoint) = &self.endpoint else {
+            return false;
+        };
+        let dialed = tokio::task::block_in_place(|| endpoint.connect_blocking());
         let rpc = match dialed {
             Ok(rpc) => rpc,
             Err(e) => {
@@ -965,7 +1077,7 @@ impl FleetActor {
             .collect();
         let from = last_cp.height().max(start_height.saturating_sub(1));
         info!(
-            upstream = %self.endpoint.describe(),
+            upstream = %endpoint.describe(),
             node_tip = rpc.tip_at_connect,
             from,
             members = self.members.len(),
@@ -979,13 +1091,88 @@ impl FleetActor {
             tip: Some(tip.max(from)),
             started: unix_now(),
         });
-        self.conn = Some(FleetConn {
+        self.conn = Some(FleetConn::Bitcoind {
             rpc,
             emitter: Some(emitter),
             mempool: None,
         });
         self.at_tip = false;
         self.backoff.reset();
+        self.reconnect_warned = false;
+        self.publish(BtcConnState::Syncing);
+        true
+    }
+
+    /// Build one light client for every member: a member that has synced resumes from its
+    /// own chain, a fresh one scans from the recovery floor below its birthday, and a pending
+    /// rescan or a resync after rejected header batches restarts a member lower.
+    fn connect_kyoto(&mut self) -> bool {
+        let BtcEndpoint::Kyoto(endpoint) = &self.endpoint else {
+            return false;
+        };
+        let resync = crate::btc::kyoto::resync_depth(self.header_sync_failures);
+        let mut plan = Vec::with_capacity(self.members.len());
+        for member in &self.members {
+            let floor = crate::btc::kyoto::recovery_floor(self.network, member.birthday);
+            let (scan, start) = if member.fresh() {
+                (ScanKind::Recovery(floor), floor)
+            } else {
+                let tip = member.wallet.latest_checkpoint();
+                let resync_at =
+                    resync.map(|depth| crate::btc::kyoto::resync_checkpoint(&tip, depth, floor));
+                let restart = match (resync_at, member.rescan_from) {
+                    (Some(a), Some(b)) => Some(if b.height < a.height { b } else { a }),
+                    (a, b) => a.or(b),
+                };
+                match restart {
+                    Some(checkpoint) => (ScanKind::Recovery(checkpoint), checkpoint),
+                    None => {
+                        let cp = crate::btc::kyoto::sync_tree_start(&tip);
+                        (
+                            ScanKind::Sync,
+                            bdk_kyoto::HashCheckpoint::new(cp.height(), cp.hash()),
+                        )
+                    }
+                }
+            };
+            plan.push((scan, start));
+        }
+        let wallets: Vec<(&Wallet, ScanKind)> = self
+            .members
+            .iter()
+            .zip(&plan)
+            .map(|(member, (scan, _))| (&member.wallet, *scan))
+            .collect();
+        let conn = match endpoint.connect_fleet(&wallets, FLEET_RELOAD_AFTER_BLOCKS) {
+            Ok(conn) => conn,
+            Err(e) => {
+                let delay = self.backoff.next_delay();
+                if self.reconnect_warned {
+                    debug!("connect to the upstream failed (retrying in {delay:?}): {e:#}");
+                } else {
+                    warn!("connect to the upstream failed (retrying in {delay:?}): {e:#}");
+                    self.reconnect_warned = true;
+                }
+                self.next_attempt = Instant::now() + delay;
+                self.publish(BtcConnState::Down);
+                return false;
+            }
+        };
+        let watches = self
+            .members
+            .iter()
+            .zip(&plan)
+            .map(|(member, (_, start))| ScriptWatch::new(&member.wallet, *start))
+            .collect();
+        let from = conn.tree_start();
+        self.catch_up = Some(ScanProgress {
+            from,
+            height: from,
+            tip: None,
+            started: unix_now(),
+        });
+        self.conn = Some(FleetConn::Kyoto { conn, watches });
+        self.at_tip = false;
         self.reconnect_warned = false;
         self.publish(BtcConnState::Syncing);
         true
@@ -1098,19 +1285,33 @@ impl FleetActor {
     }
 
     fn pass(&mut self) -> anyhow::Result<PassResult> {
-        let Some(conn) = self.conn.as_mut() else {
+        if matches!(self.conn, Some(FleetConn::Kyoto { .. })) {
+            return self.kyoto_pass();
+        }
+        let Some(FleetConn::Bitcoind {
+            emitter: conn_emitter,
+            mempool: conn_mempool,
+            ..
+        }) = self.conn.as_mut()
+        else {
             return Ok(PassResult::Idle);
         };
-        if let Some(rx) = conn.mempool.as_ref() {
+        if let Some(rx) = conn_mempool.as_ref() {
             return match rx.try_recv() {
                 Ok((emitter, event)) => {
-                    conn.emitter = Some(emitter);
-                    conn.mempool = None;
+                    *conn_emitter = Some(emitter);
+                    *conn_mempool = None;
                     let event = event.map_err(|e| anyhow::anyhow!("mempool: {e}"))?;
                     let update: Vec<(Arc<Transaction>, u64)> = event.update;
                     let evicted: Vec<(Txid, u64)> = event.evicted;
                     for member in &mut self.members {
-                        member.wallet.apply_unconfirmed_txs(update.iter().cloned());
+                        let sightings: Vec<(Arc<Transaction>, u64)> = update
+                            .iter()
+                            .map(|(tx, seen)| {
+                                (tx.clone(), seen_after_conflicts(&member.wallet, tx, *seen))
+                            })
+                            .collect();
+                        member.wallet.apply_unconfirmed_txs(sightings);
                         let ours: Vec<(Txid, u64)> = evicted
                             .iter()
                             .filter(|(txid, _)| member.wallet.tx_graph().get_tx(*txid).is_some())
@@ -1129,7 +1330,7 @@ impl FleetActor {
                 )),
             };
         }
-        let Some(mut emitter) = conn.emitter.take() else {
+        let Some(mut emitter) = conn_emitter.take() else {
             return Ok(PassResult::Idle);
         };
         let members = &mut self.members;
@@ -1157,12 +1358,12 @@ impl FleetActor {
         let at_tip = match pulled {
             Ok(at_tip) => at_tip,
             Err(e) => {
-                conn.emitter = Some(emitter);
+                *conn_emitter = Some(emitter);
                 return Err(e);
             }
         };
         if !at_tip {
-            conn.emitter = Some(emitter);
+            *conn_emitter = Some(emitter);
             return Ok(PassResult::More);
         }
         // Caught up: one mempool pass on its own thread (it is one `getrawtransaction` per
@@ -1175,8 +1376,264 @@ impl FleetActor {
                 let _ = tx.send((emitter, event));
             })
             .context("spawn the mempool pass")?;
-        conn.mempool = Some(rx);
+        *conn_mempool = Some(rx);
         Ok(PassResult::More)
+    }
+
+    /// One poll of the light client: apply a delivered batch, one update per member, then
+    /// check each member's watched scripts against what the update revealed.
+    fn kyoto_pass(&mut self) -> anyhow::Result<PassResult> {
+        let Some(FleetConn::Kyoto { conn, watches }) = self.conn.as_mut() else {
+            return Ok(PassResult::Idle);
+        };
+        let updates = match conn.try_next_updates() {
+            Ok(Some(updates)) => updates,
+            Ok(None) => {
+                if let (Some(progress), Some(scan)) = (conn.progress(), self.catch_up.as_mut()) {
+                    scan.tip = Some(progress.chain_height.max(scan.from));
+                    scan.height = progress.scanned_through(scan.from).max(scan.height);
+                }
+                return Ok(PassResult::Idle);
+            }
+            Err(e @ KyotoFailure::HeaderSync { .. }) => {
+                self.header_sync_failures = self.header_sync_failures.saturating_add(1);
+                return Err(anyhow::anyhow!(e));
+            }
+            Err(e) => return Err(anyhow::anyhow!(e)),
+        };
+        self.header_sync_failures = 0;
+        self.backoff.reset();
+        let chain_height = conn.progress().map(|p| p.chain_height);
+        let mut rescans = Vec::new();
+        let mut completed = Vec::new();
+        let mut tip = 0;
+        for (id, update) in updates {
+            let id = id.to_string();
+            let Some(index) = self.members.iter().position(|m| m.id == id) else {
+                continue;
+            };
+            let member = &mut self.members[index];
+            let last_active = update.last_active_indices.clone();
+            member
+                .wallet
+                .apply_update(update)
+                .map_err(|e| anyhow::anyhow!("apply kyoto update to '{}': {e}", member.name))?;
+            member.reads.changed();
+            tip = tip.max(member.tip());
+            let Some(watch) = watches.get_mut(index) else {
+                continue;
+            };
+            watch.extend(&last_active, member.wallet.spk_index().lookahead());
+            match watch.rescan_from(&member.wallet) {
+                Some(checkpoint) => rescans.push((index, checkpoint)),
+                None if member.rescan_from.is_some() => completed.push(index),
+                None => {}
+            }
+        }
+        if let Some(scan) = self.catch_up.as_mut() {
+            scan.height = scan.height.max(tip);
+            scan.tip = Some(scan.tip.unwrap_or(tip).max(tip));
+        }
+        for index in completed {
+            let member = &mut self.members[index];
+            member.rescan_from = None;
+            if let Err(e) = self.store.clear_rescan(&member.id) {
+                warn!(wallet = %member.name, "failed to clear the completed rescan: {e:#}");
+            }
+            info!(wallet = %member.name, "rescan complete");
+        }
+        let at_tip = chain_height.is_none_or(|height| tip >= height);
+        if at_tip {
+            self.settle_evictions();
+        }
+        if !rescans.is_empty() {
+            for (index, checkpoint) in rescans {
+                let member = &mut self.members[index];
+                // Persist first, restart second: a restart mid-loop must resume the rescan.
+                if let Err(e) = self.store.save_rescan(
+                    &member.id,
+                    checkpoint.height,
+                    &checkpoint.hash.to_string(),
+                ) {
+                    warn!(wallet = %member.name, "failed to record the pending rescan: {e:#}");
+                }
+                info!(
+                    wallet = %member.name,
+                    from = checkpoint.height,
+                    "the scan revealed addresses past the scripts the light client watched; \
+                     rebuilding it to rescan this wallet from an older checkpoint"
+                );
+                member.rescan_from = Some(checkpoint);
+            }
+            // A deliberate restart, not an outage: no backoff.
+            self.conn = None;
+            self.catch_up = None;
+            self.at_tip = false;
+            self.next_attempt = Instant::now();
+            return Ok(PassResult::More);
+        }
+        Ok(if at_tip {
+            PassResult::AtTip
+        } else {
+            PassResult::More
+        })
+    }
+
+    /// Start the `[mempool]` feed if the fleet runs over kyoto and a source can run.
+    fn start_feed(&mut self, mempool: &MempoolConfig, base: Duration, max: Duration) {
+        let BtcEndpoint::Kyoto(kyoto) = &self.endpoint else {
+            return;
+        };
+        let Some(target) = crate::btc::mempool_feed::feed_target(
+            mempool,
+            self.network,
+            kyoto.peers(),
+            kyoto.receive_window(),
+        ) else {
+            if !mempool.sources.is_empty() {
+                warn!(
+                    "[mempool] names no source that can run for the Bitcoin fleet; members \
+                     see payments only once they confirm"
+                );
+            }
+            return;
+        };
+        info!(
+            source = target.source().as_str(),
+            endpoint = %target.describe(),
+            "starting the Bitcoin fleet's mempool feed (0-conf receives)"
+        );
+        self.feed = Some(MempoolFeed::start(target, base, max));
+    }
+
+    /// Drain the feed's queued events; true when a member changed.
+    fn feed_step(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(event) = self.feed.as_mut().and_then(MempoolFeed::try_next) {
+            match event {
+                FeedEvent::Delta(delta) => {
+                    let now = unix_now();
+                    for txid in &delta.removed {
+                        self.feed_held.remove(txid);
+                        if self.held_unconfirmed(*txid) {
+                            self.pending_evictions.entry(*txid).or_insert(now);
+                        }
+                    }
+                    let mut touched = Vec::new();
+                    for (index, member) in self.members.iter_mut().enumerate() {
+                        let sightings: Vec<(Arc<Transaction>, u64)> = delta
+                            .added
+                            .iter()
+                            .filter(|feed_tx| {
+                                crate::btc::mempool_feed::wallet_relevant(&member.wallet, feed_tx)
+                            })
+                            .map(|feed_tx| {
+                                let seen =
+                                    seen_after_conflicts(&member.wallet, &feed_tx.tx, feed_tx.seen);
+                                (feed_tx.tx.clone(), seen)
+                            })
+                            .collect();
+                        if sightings.is_empty() {
+                            continue;
+                        }
+                        for (tx, _) in &sightings {
+                            let txid = tx.compute_txid();
+                            info!(wallet = %member.name, %txid, "mempool feed: a wallet transaction is in the mempool");
+                            self.feed_held.insert(txid);
+                            self.pending_evictions.remove(&txid);
+                        }
+                        member.wallet.apply_unconfirmed_txs(sightings);
+                        member.reads.changed();
+                        touched.push(index);
+                    }
+                    if !touched.is_empty() {
+                        changed = true;
+                        if let Err(e) = self.write(&touched) {
+                            warn!("failed to write the mempool feed's sightings: {e:#}");
+                        }
+                    }
+                }
+                FeedEvent::Snapshot(snapshot) => {
+                    let now = unix_now();
+                    let gone: Vec<Txid> = self
+                        .feed_held
+                        .iter()
+                        .filter(|txid| !snapshot.held.contains(*txid))
+                        .copied()
+                        .collect();
+                    for txid in gone {
+                        self.feed_held.remove(&txid);
+                        if self.held_unconfirmed(txid) {
+                            self.pending_evictions.entry(txid).or_insert(now);
+                        }
+                    }
+                    for txid in &snapshot.held {
+                        if self.held_unconfirmed(*txid) {
+                            self.feed_held.insert(*txid);
+                            self.pending_evictions.remove(txid);
+                        }
+                    }
+                }
+                FeedEvent::Connected { .. }
+                | FeedEvent::Disconnected(_)
+                | FeedEvent::SnapshotProgress(_) => {}
+            }
+        }
+        if changed {
+            let state = self.conn_state();
+            self.publish(state);
+        }
+        changed
+    }
+
+    /// Whether any member holds `txid` unconfirmed.
+    fn held_unconfirmed(&self, txid: Txid) -> bool {
+        self.members.iter().any(|member| {
+            member
+                .wallet
+                .get_tx(txid)
+                .is_some_and(|wtx| !wtx.chain_position.is_confirmed())
+        })
+    }
+
+    /// Evict, from every member holding it unconfirmed, each transaction the feed reported
+    /// gone that the scan (now at tip) did not confirm meanwhile.
+    fn settle_evictions(&mut self) {
+        if self.pending_evictions.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_evictions);
+        let mut touched = Vec::new();
+        for (index, member) in self.members.iter_mut().enumerate() {
+            let evicted: Vec<(Txid, u64)> = pending
+                .iter()
+                .filter(|(txid, _)| {
+                    member
+                        .wallet
+                        .get_tx(**txid)
+                        .is_some_and(|wtx| !wtx.chain_position.is_confirmed())
+                })
+                .map(|(txid, at)| (*txid, *at))
+                .collect();
+            if evicted.is_empty() {
+                continue;
+            }
+            member.wallet.apply_evicted_txs(evicted);
+            member.reads.changed();
+            touched.push(index);
+        }
+        if let Err(e) = self.write(&touched) {
+            warn!("failed to write the fleet's mempool evictions: {e:#}");
+        }
+    }
+
+    /// The connection state members report now.
+    fn conn_state(&self) -> BtcConnState {
+        match (&self.conn, self.at_tip) {
+            (None, _) => BtcConnState::Down,
+            (Some(_), true) => BtcConnState::Ready,
+            (Some(_), false) => BtcConnState::Syncing,
+        }
     }
 
     /// Write the members whose staged changes are due (see [`FLEET_FLUSH_EVERY_BLOCKS`]), all in
@@ -1190,7 +1647,10 @@ impl FleetActor {
             let tip = member.tip();
             let crossed =
                 tip / FLEET_FLUSH_EVERY_BLOCKS != member.flushed_tip / FLEET_FLUSH_EVERY_BLOCKS;
-            if force || crossed || has_wallet_content(staged) {
+            // A member that never wrote a tip writes its first at once: until then a crash
+            // would send it back to its birthday.
+            let first = member.flushed_tip == 0;
+            if force || crossed || first || has_wallet_content(staged) {
                 due.push(index);
             }
         }

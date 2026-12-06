@@ -737,7 +737,7 @@ Live: `regtest_btc_spend_policy.rs`, over bitcoind (the check is chain-source in
 
 Experimental and off by default. Many watch-only BIP 84 wallets (an account xpub and a
 birthday each, one manifest per wallet under `fleet/btc/wallets.d/`) served by one actor over
-one bitcoind connection. A member is a plain `bdk_wallet::Wallet` keyed in the one database
+one upstream connection, bitcoind or kyoto. A member is a plain `bdk_wallet::Wallet` keyed in the one database
 by its external descriptor's id; its reads are the same `WalletReads` and free functions a
 configured wallet's actor uses, so a member answers every read RPC as an `init --xpub`
 wallet with the same xpub would. Sends, `bumpfee` and `abandontransaction` refuse as a
@@ -757,8 +757,17 @@ recording anything.
   compacts the rows to one. Every 4,320 blocks the actor reloads every member through that
   load, which bounds the in-memory chains. An anchor height is never dropped: BDK reads a
   transaction whose anchor height is missing from the chain as unconfirmed.
-- **Not yet:** the kyoto light client (resolve refuses it), a catch-up connection that keeps
-  a deep-birthday arrival from holding every member at `syncing`, and descriptor (non-BIP 84)
+- **One light client for every member** over kyoto (`KyotoEndpoint::connect_fleet`, bdk_kyoto's
+  multi-wallet builder): a synced member resumes from its own chain, a fresh one from the
+  recovery floor below its birthday (no birthday anchor is resolved), and the header tree
+  starts at the lowest of them. Each member keeps its own `ScriptWatch`; one that reveals past
+  it is owed a rescan, persisted in the store (`fleet_rescans`) until a rebuilt client
+  completes it. A walk below the tip delivers every 4,320 blocks and the members reload, so
+  the in-memory chains stay bounded during a long walk too. One `[mempool]` feed is matched
+  against every member; a removal is settled at the next update, as on a configured wallet.
+  Fees come from the peer tier alone, and `sendrawtransaction` on a member is refused.
+- **Not yet:** a catch-up connection that keeps a deep-birthday arrival from holding every
+  member at `syncing`, birthday anchors for kyoto members, and descriptor (non-BIP 84)
   manifests.
 
 ## Not yet implemented

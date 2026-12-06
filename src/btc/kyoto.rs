@@ -76,9 +76,14 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context as _};
 use bdk_kyoto::bip157::{AddrV2, ServiceFlags};
 use bdk_kyoto::builder::{Builder, BuilderExt as _};
-use bdk_kyoto::{HashCheckpoint, Info, Requester, SyncConfig, TrustedPeer, Update, Warning};
+use bdk_kyoto::state::Idle;
+use bdk_kyoto::wallets::{Multiple, Single};
+use bdk_kyoto::{
+    HashCheckpoint, Info, LightClient, Requester, SyncConfig, TrustedPeer, Update, UpdateError,
+    UpdateSubscriber, Wallets, Warning,
+};
 use bdk_wallet::bitcoin::{BlockHash, FeeRate, Transaction};
-use bdk_wallet::chain::CheckPoint;
+use bdk_wallet::chain::{CheckPoint, DescriptorId};
 use bdk_wallet::{KeychainKind, Wallet};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -271,7 +276,7 @@ pub struct ScriptWatch {
 impl ScriptWatch {
     /// The set bdk_kyoto builds for `wallet`, the scan starting at `start`: every script
     /// the wallet's index holds.
-    fn new(wallet: &Wallet, start: HashCheckpoint) -> Self {
+    pub(crate) fn new(wallet: &Wallet, start: HashCheckpoint) -> Self {
         let index = wallet.spk_index();
         let watched = KEYCHAINS
             .into_iter()
@@ -288,7 +293,7 @@ impl ScriptWatch {
     /// highest used indices were `last_active`: revealed through each of them, and
     /// replenished its lookahead past it. Only ever widens: a keychain the update did not
     /// touch keeps its set.
-    fn extend(&mut self, last_active: &BTreeMap<KeychainKind, u32>, lookahead: u32) {
+    pub(crate) fn extend(&mut self, last_active: &BTreeMap<KeychainKind, u32>, lookahead: u32) {
         for (keychain, used) in last_active {
             let through = used.saturating_add(lookahead);
             self.watched
@@ -672,16 +677,131 @@ impl KyotoEndpoint {
         rescan: Option<HashCheckpoint>,
     ) -> anyhow::Result<KyotoConn> {
         self.preflight()?;
-        let network = crate::btc::keys::network(self.network);
         let (scan_type, start, target) = self.scan_plan(wallet, birthday, resync, rescan);
         let tree_start = start.height;
         let resolution = target.map(|target| (tree_start, target));
         let watch = ScriptWatch::new(wallet, start);
 
+        let (builder, relay) = self.light_client_builder()?;
+        let client = match scan_type {
+            ScanKind::Sync => {
+                builder.build_with_wallet(wallet, SyncConfig::sync_from_last_checkpoint().build())
+            }
+            ScanKind::Recovery(checkpoint) => builder
+                .build_with_wallet(wallet, SyncConfig::wallet_recovery_sync(checkpoint).build()),
+        }
+        .map_err(|e| anyhow!("build the kyoto light client: {e}"))
+        .with_context(|| format!("connect to {}", self.describe()))?;
+        let client = self.start_light_client(client, relay, tree_start)?;
+
+        // A first scan starting below the birthday gets a resolver: a task that waits for
+        // the node's own header chain to cover the birthday, resolves it to a
+        // `(height, hash)` anchor, and hands the pair to the actor (which persists it and
+        // restarts the scan there). It rides the same channel-fed shape as the bridge - the
+        // actor polls, nothing blocks - and dies with the connection.
+        let anchor = resolution.map(|(scan_start, target)| {
+            let requester = client.requester.clone();
+            let margin = anchor_reorg_margin(self.network);
+            let (tx, rx) = oneshot::channel();
+            let task = client.spawn(async move {
+                if let Some(anchor) =
+                    resolve_birthday_anchor(requester, scan_start, target, margin).await
+                {
+                    let _ = tx.send(anchor);
+                }
+            });
+            (rx, task)
+        });
+
+        // The birthday block's time, for display, when the actor does not know it yet: the
+        // same channel-fed shape, dying with the connection, polled beside the anchor.
+        let birthday_time = birthday.block_time.is_none().then(|| {
+            let requester = client.requester.clone();
+            let (height, anchor) = (birthday.height, birthday.anchor);
+            let (tx, rx) = oneshot::channel();
+            let task = client.spawn(async move {
+                if let Some(time) = resolve_birthday_time(requester, height, anchor).await {
+                    let _ = tx.send(time);
+                }
+            });
+            (rx, task)
+        });
+
+        info!(
+            upstream = %self.describe(),
+            scan = ?scan_type,
+            from = tree_start,
+            watched = ?watch.watched,
+            "kyoto light client started"
+        );
+        Ok(KyotoConn {
+            client,
+            anchor,
+            birthday_time,
+            watch,
+        })
+    }
+
+    /// Connect one light client for several wallets (the Bitcoin fleet): each wallet is
+    /// scanned from its own `start` (a [`ScanKind::Recovery`]) or from its own checkpoint
+    /// ([`ScanKind::Sync`]), and the header tree starts at the lowest of them. Every update
+    /// the client emits arrives as one batch, one [`Update`] per wallet, keyed by its
+    /// external descriptor's id. A walk below the tip also emits a batch every
+    /// `segment_blocks` blocks, so the wallets' in-memory chains can be cut back before the
+    /// walk goes on. The builder settings, the runtime, the log drain and the failure
+    /// reporting are [`Self::connect`]'s.
+    pub fn connect_fleet(
+        &self,
+        wallets: &[(&Wallet, ScanKind)],
+        segment_blocks: u32,
+    ) -> anyhow::Result<KyotoFleetConn> {
+        self.preflight()?;
+        let (builder, relay) = self.light_client_builder()?;
+        let tree_start = wallets
+            .iter()
+            .map(|(wallet, scan)| match scan {
+                ScanKind::Sync => sync_tree_start(&wallet.latest_checkpoint()).height(),
+                ScanKind::Recovery(checkpoint) => checkpoint.height,
+            })
+            .min()
+            .unwrap_or(0);
+        let mut multi = builder.wallets().emit_update_every_n_blocks(segment_blocks);
+        for (wallet, scan) in wallets {
+            multi = match scan {
+                ScanKind::Sync => {
+                    multi.add(wallet, SyncConfig::sync_from_last_checkpoint().build())
+                }
+                ScanKind::Recovery(checkpoint) => multi.add(
+                    wallet,
+                    SyncConfig::wallet_recovery_sync(*checkpoint).build(),
+                ),
+            };
+        }
+        let client = multi
+            .build()
+            .map_err(|e| anyhow!("build the kyoto light client: {e}"))
+            .with_context(|| format!("connect to {}", self.describe()))?;
+        let client = self.start_light_client(client, relay, tree_start)?;
+        info!(
+            upstream = %self.describe(),
+            wallets = wallets.len(),
+            from = tree_start,
+            "kyoto light client started for the fleet"
+        );
+        Ok(KyotoFleetConn { client })
+    }
+
+    /// The light client's builder with every setting rose applies to it (peers, timeouts,
+    /// witness data, the whitelist), plus the loopback relay a bounded receive window dials
+    /// the peers through.
+    fn light_client_builder(
+        &self,
+    ) -> anyhow::Result<(Builder, Option<crate::btc::net::WindowRelay>)> {
+        let network = crate::btc::keys::network(self.network);
         // With a bounded window the peers are dialed through loopback stand-ins
         // (`btc::net::WindowRelay`): bound here so their ports are known before the
-        // builder sees them, served once the runtime below exists.
-        let mut relay = match self.receive_window {
+        // builder sees them, served once the runtime exists.
+        let relay = match self.receive_window {
             Some(bytes) => {
                 let targets: Vec<SocketAddr> = self
                     .peers
@@ -738,17 +858,21 @@ impl KyotoEndpoint {
         if !self.peers.is_empty() {
             builder = builder.whitelist_only();
         }
+        Ok((builder, relay))
+    }
 
-        let client = match scan_type {
-            ScanKind::Sync => {
-                builder.build_with_wallet(wallet, SyncConfig::sync_from_last_checkpoint().build())
-            }
-            ScanKind::Recovery(checkpoint) => builder
-                .build_with_wallet(wallet, SyncConfig::wallet_recovery_sync(checkpoint).build()),
-        }
-        .map_err(|e| anyhow!("build the kyoto light client: {e}"))
-        .with_context(|| format!("connect to {}", self.describe()))?;
-
+    /// Start a built light client on a runtime of its own, with the log drain and the
+    /// bridge task that feeds its updates to the actor.
+    fn start_light_client<W>(
+        &self,
+        client: LightClient<Idle, W>,
+        mut relay: Option<crate::btc::net::WindowRelay>,
+        tree_start: u32,
+    ) -> anyhow::Result<ClientTasks<<UpdateSubscriber<W> as NextUpdate>::Item>>
+    where
+        W: Wallets,
+        UpdateSubscriber<W>: NextUpdate,
+    {
         // Everything the light client spawns goes onto this runtime (`LightClient::start`
         // and the tasks below all use `tokio::spawn`, which targets the entered context),
         // so `KyotoConn`'s drop can end the lot. Two workers: the node loop plus a peer or
@@ -838,7 +962,7 @@ impl KyotoEndpoint {
 
         let bridge = tokio::spawn(async move {
             loop {
-                match updates.update().await {
+                match updates.next_update().await {
                     Ok(update) => {
                         if tx.send(Ok(update)).await.is_err() {
                             break;
@@ -859,66 +983,20 @@ impl KyotoEndpoint {
                 }
             }
         });
-
-        // A first scan starting below the birthday gets a resolver: a task that waits for
-        // the node's own header chain to cover the birthday, resolves it to a
-        // `(height, hash)` anchor, and hands the pair to the actor (which persists it and
-        // restarts the scan there). It rides the same channel-fed shape as the bridge - the
-        // actor polls, nothing blocks - and dies with the connection.
-        let anchor = resolution.map(|(scan_start, target)| {
-            let requester = requester.clone();
-            let margin = anchor_reorg_margin(self.network);
-            let (tx, rx) = oneshot::channel();
-            let task = tokio::spawn(async move {
-                if let Some(anchor) =
-                    resolve_birthday_anchor(requester, scan_start, target, margin).await
-                {
-                    let _ = tx.send(anchor);
-                }
-            });
-            (rx, task)
-        });
-
-        // The birthday block's time, for display, when the actor does not know it yet: the
-        // same channel-fed shape, dying with the connection, polled beside the anchor.
-        let birthday_time = birthday.block_time.is_none().then(|| {
-            let requester = requester.clone();
-            let (height, anchor) = (birthday.height, birthday.anchor);
-            let (tx, rx) = oneshot::channel();
-            let task = tokio::spawn(async move {
-                if let Some(time) = resolve_birthday_time(requester, height, anchor).await {
-                    let _ = tx.send(time);
-                }
-            });
-            (rx, task)
-        });
-
         drop(entered);
-
-        info!(
-            upstream = %self.describe(),
-            scan = ?scan_type,
-            from = tree_start,
-            watched = ?watch.watched,
-            "kyoto light client started"
-        );
-        Ok(KyotoConn {
+        Ok(ClientTasks {
             updates: rx,
             requester,
             bridge,
             logs,
-            anchor,
             _relay: relay,
             runtime: Some(runtime),
-            birthday_time,
             tree_start,
-            watch,
             fee_sampler: None,
             started: Some(Instant::now()),
             progress: progress_rx,
         })
     }
-
     /// Where a fresh scan starts - the checkpoint the light client's header tree is
     /// anchored at for it (no header at or below that height is ever in the tree) - and
     /// whether a birthday-anchor resolution should run beside it.
@@ -1027,7 +1105,7 @@ const SYNC_WALK_BACK_CHECKPOINTS: usize = 7;
 /// The checkpoint a `Sync` scan's header tree is anchored at: the one
 /// [`SYNC_WALK_BACK_CHECKPOINTS`] steps below the tip along the wallet's own (sparse)
 /// checkpoint chain, or the lowest one when the chain is shorter.
-fn sync_tree_start(tip: &CheckPoint) -> CheckPoint {
+pub(crate) fn sync_tree_start(tip: &CheckPoint) -> CheckPoint {
     tip.iter()
         .take(SYNC_WALK_BACK_CHECKPOINTS + 1)
         .last()
@@ -1239,7 +1317,31 @@ async fn resolve_birthday_anchor(
 /// runtime every light-client task lives on, so nothing of the connection survives it (see
 /// [`KyotoEndpoint::connect`] for why the runtime exists).
 pub struct KyotoConn {
-    updates: mpsc::Receiver<Result<Update, KyotoFailure>>,
+    /// The light client itself: its runtime, bridge and log drain.
+    client: ClientTasks<Update>,
+    /// The birthday-anchor resolution, when this connect launched one (see
+    /// [`resolve_birthday_anchor`]): the channel its result arrives on plus the task
+    /// itself, taken on delivery and aborted with the connection otherwise.
+    anchor: Option<(oneshot::Receiver<BirthdayAnchor>, JoinHandle<()>)>,
+    /// The birthday block-time resolution ([`resolve_birthday_time`]), when this connect
+    /// launched one - polled like the anchor's.
+    birthday_time: Option<(oneshot::Receiver<u64>, JoinHandle<()>)>,
+    /// The scripts this connection matches filters against (see [`ScriptWatch`]).
+    watch: ScriptWatch,
+}
+
+/// A live kyoto connection serving several wallets ([`KyotoEndpoint::connect_fleet`]). Each
+/// update is one batch, one [`Update`] per wallet. Dropping it ends the light client as
+/// [`KyotoConn`]'s drop does.
+pub struct KyotoFleetConn {
+    client: ClientTasks<Vec<(DescriptorId, Update)>>,
+}
+
+/// What a started light client is made of, whichever wallets it serves: the channel the
+/// bridge task feeds, the requester, and the runtime every light-client task lives on.
+/// Dropping it shuts the node down and then the runtime.
+struct ClientTasks<U> {
+    updates: mpsc::Receiver<Result<U, KyotoFailure>>,
     requester: Requester,
     bridge: JoinHandle<()>,
     logs: JoinHandle<()>,
@@ -1249,26 +1351,162 @@ pub struct KyotoConn {
     /// The light client's own runtime. `Option` only so `Drop` can take it: shutting a
     /// runtime down consumes it.
     runtime: Option<tokio::runtime::Runtime>,
-    /// The birthday-anchor resolution, when this connect launched one (see
-    /// [`resolve_birthday_anchor`]): the channel its result arrives on plus the task
-    /// itself, taken on delivery and aborted with the connection otherwise.
-    anchor: Option<(oneshot::Receiver<BirthdayAnchor>, JoinHandle<()>)>,
-    /// The birthday block-time resolution ([`resolve_birthday_time`]), when this connect
-    /// launched one - polled like the anchor's.
-    birthday_time: Option<(oneshot::Receiver<u64>, JoinHandle<()>)>,
     /// The height the header tree is anchored at (see [`KyotoEndpoint::scan_plan`]): what
     /// a later resolution on this connection can and cannot reach.
     tree_start: u32,
-    /// The scripts this connection matches filters against (see [`ScriptWatch`]).
-    watch: ScriptWatch,
-    /// The background fee sampler, once an estimate armed it ([`Self::arm_fee_sampler`]).
+    /// The background fee sampler, once an estimate armed it ([`KyotoConn::arm_fee_sampler`]).
     fee_sampler: Option<JoinHandle<()>>,
     /// When the node started, until the first update is delivered: what the "caught up"
     /// line reports, so a restart's cost is visible in the log.
     started: Option<Instant>,
-    /// The latest filter-download progress the node reported (see [`Self::progress`]),
+    /// The latest filter-download progress the node reported (see [`KyotoConn::progress`]),
     /// written by the info drain.
     progress: watch::Receiver<Option<KyotoProgress>>,
+}
+
+/// The update a light client's subscriber delivers once it reaches the tip: one [`Update`]
+/// for a single wallet, a batch for several.
+trait NextUpdate: Send + 'static {
+    type Item: CaughtUp + Send + 'static;
+    fn next_update(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Self::Item, UpdateError>> + Send;
+}
+
+impl NextUpdate for UpdateSubscriber<Single> {
+    type Item = Update;
+    fn next_update(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<Update, UpdateError>> + Send {
+        self.update()
+    }
+}
+
+impl NextUpdate for UpdateSubscriber<Multiple> {
+    type Item = Vec<(DescriptorId, Update)>;
+    async fn next_update(&mut self) -> Result<Vec<(DescriptorId, Update)>, UpdateError> {
+        self.updates().await.map(Iterator::collect)
+    }
+}
+
+/// The height an update brings the wallets to, for the "caught up" log line.
+trait CaughtUp {
+    fn tip(&self) -> Option<u32>;
+}
+
+impl CaughtUp for Update {
+    fn tip(&self) -> Option<u32> {
+        self.chain.as_ref().map(|cp| cp.height())
+    }
+}
+
+impl CaughtUp for Vec<(DescriptorId, Update)> {
+    fn tip(&self) -> Option<u32> {
+        self.iter().filter_map(|(_, update)| update.tip()).max()
+    }
+}
+
+impl<U: CaughtUp> ClientTasks<U> {
+    /// Spawn `future` on the light client's runtime, so it dies with the connection.
+    fn spawn<F>(&self, future: F) -> JoinHandle<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        match self.runtime.as_ref() {
+            Some(runtime) => runtime.spawn(future),
+            None => tokio::spawn(future),
+        }
+    }
+
+    /// The next completed sync, or `None` when the client has not reached tip since the
+    /// last one (see [`KyotoConn::try_next_update`]).
+    fn try_next(&mut self) -> Result<Option<U>, KyotoFailure> {
+        match self.updates.try_recv() {
+            Ok(Ok(update)) => {
+                if let Some(started) = self.started.take() {
+                    info!(
+                        from = self.tree_start,
+                        tip = update.tip(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "the light client caught up: headers and filters synced from `from` \
+                         (a restart of a synced wallet resumes a few blocks below its tip)"
+                    );
+                }
+                Ok(Some(update))
+            }
+            Ok(Err(e)) => Err(e),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(KyotoFailure::Stream(
+                "the kyoto node stopped running".to_string(),
+            )),
+        }
+    }
+
+    /// See [`KyotoConn::arm_fee_sampler`].
+    fn arm_fee_sampler(&mut self, samples: SharedFeeSamples, network: BitcoinNetwork) {
+        // Arming is a use: the task's first idle check must not find the ring unread and
+        // exit before the estimate that armed it gets to mark it.
+        lock(&samples).mark_used(Instant::now());
+        if self
+            .fee_sampler
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            return;
+        };
+        let requester = self.requester.clone();
+        self.fee_sampler = Some(runtime.spawn(async move {
+            debug!("fee sampler started");
+            loop {
+                let idle = lock(&samples)
+                    .last_used()
+                    .is_none_or(|used| used.elapsed() > FEE_SAMPLER_IDLE);
+                if idle {
+                    debug!("fee sampler stopped: no estimate for a day");
+                    return;
+                }
+                let depth = crate::btc::fee_samples::CAPACITY as u32;
+                if let Err(e) =
+                    refresh_fee_samples(&requester, &samples, network, depth, false).await
+                {
+                    debug!("fee sampler pass failed ({e:#}); retrying");
+                }
+                tokio::time::sleep(FEE_SAMPLER_POLL).await;
+            }
+        }));
+    }
+}
+
+impl KyotoFleetConn {
+    /// The height the header tree is anchored at: the lowest start among the wallets.
+    pub fn tree_start(&self) -> u32 {
+        self.client.tree_start
+    }
+
+    /// See [`KyotoConn::progress`].
+    pub fn progress(&self) -> Option<KyotoProgress> {
+        *self.client.progress.borrow()
+    }
+
+    /// The next completed sync, one [`Update`] per wallet; see [`KyotoConn::try_next_update`].
+    pub fn try_next_updates(
+        &mut self,
+    ) -> Result<Option<Vec<(DescriptorId, Update)>>, KyotoFailure> {
+        self.client.try_next()
+    }
+
+    /// See [`KyotoConn::requester`].
+    pub fn requester(&self) -> Requester {
+        self.client.requester.clone()
+    }
+
+    /// See [`KyotoConn::arm_fee_sampler`].
+    pub fn arm_fee_sampler(&mut self, samples: SharedFeeSamples, network: BitcoinNetwork) {
+        self.client.arm_fee_sampler(samples, network);
+    }
 }
 
 /// Where the light client's filter download stands, from `bip157`'s progress reports: the
@@ -1317,14 +1555,14 @@ impl KyotoProgress {
 impl KyotoConn {
     /// The height the header tree is anchored at: where this connection's scan started.
     pub fn tree_start(&self) -> u32 {
-        self.tree_start
+        self.client.tree_start
     }
 
     /// The latest filter-download progress the node reported, `None` before the first
     /// report on this connection. Read on the actor's idle poll for the catch-up it
     /// publishes (`BtcSyncStatus::scan`).
     pub fn progress(&self) -> Option<KyotoProgress> {
-        *self.progress.borrow()
+        *self.client.progress.borrow()
     }
 
     /// The birthday block's header time, once the resolution task has it; `None` while it
@@ -1352,25 +1590,7 @@ impl KyotoConn {
     /// batch it rejected ([`KyotoFailure::HeaderSync`]); the actor treats both like a
     /// bitcoind transport error and reconnects with backoff, the latter deeper each time.
     pub fn try_next_update(&mut self) -> Result<Option<Update>, KyotoFailure> {
-        match self.updates.try_recv() {
-            Ok(Ok(update)) => {
-                if let Some(started) = self.started.take() {
-                    info!(
-                        from = self.tree_start,
-                        tip = update.chain.as_ref().map(|cp| cp.height()),
-                        elapsed_ms = started.elapsed().as_millis() as u64,
-                        "the light client caught up: headers and filters synced from `from` \
-                         (a restart of a synced wallet resumes a few blocks below its tip)"
-                    );
-                }
-                Ok(Some(update))
-            }
-            Ok(Err(e)) => Err(e),
-            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::error::TryRecvError::Disconnected) => Err(KyotoFailure::Stream(
-                "the kyoto node stopped running".to_string(),
-            )),
-        }
+        self.client.try_next()
     }
 
     /// After the actor applied an update from this connection and [`Self::extend_watch`]ed
@@ -1394,7 +1614,7 @@ impl KyotoConn {
     /// rusqlite persister is not `Sync`. `Requester` is a clone of a channel sender, so this
     /// costs nothing.
     pub fn requester(&self) -> Requester {
-        self.requester.clone()
+        self.client.requester.clone()
     }
 
     /// Start the background fee sampler if it is not running: it keeps the last
@@ -1403,39 +1623,7 @@ impl KyotoConn {
     /// The actor arms it on every estimate; it stops by itself [`FEE_SAMPLER_IDLE`] after
     /// the last one, and with the connection.
     pub fn arm_fee_sampler(&mut self, samples: SharedFeeSamples, network: BitcoinNetwork) {
-        // Arming is a use: the task's first idle check must not find the ring unread and
-        // exit before the estimate that armed it gets to mark it.
-        lock(&samples).mark_used(Instant::now());
-        if self
-            .fee_sampler
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-        {
-            return;
-        }
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
-        };
-        let requester = self.requester.clone();
-        self.fee_sampler = Some(runtime.spawn(async move {
-            debug!("fee sampler started");
-            loop {
-                let idle = lock(&samples)
-                    .last_used()
-                    .is_none_or(|used| used.elapsed() > FEE_SAMPLER_IDLE);
-                if idle {
-                    debug!("fee sampler stopped: no estimate for a day");
-                    return;
-                }
-                let depth = crate::btc::fee_samples::CAPACITY as u32;
-                if let Err(e) =
-                    refresh_fee_samples(&requester, &samples, network, depth, false).await
-                {
-                    debug!("fee sampler pass failed ({e:#}); retrying");
-                }
-                tokio::time::sleep(FEE_SAMPLER_POLL).await;
-            }
-        }));
+        self.client.arm_fee_sampler(samples, network);
     }
 
     /// Resolve the birthday anchor again against the node's headers - the actor's move
@@ -1451,14 +1639,14 @@ impl KyotoConn {
         // Against this connection's tree, not the recovery floor: a synced wallet's tree
         // starts a few checkpoints below its tip, and a birthday below that cannot be
         // verified here at all (the escalating redials cover a reorg that deep).
-        let tree_start = self.tree_start;
+        let tree_start = self.client.tree_start;
         let Some(target) = resolution_target(tree_start, birthday) else {
             return;
         };
-        let Some(runtime) = self.runtime.as_ref() else {
+        let Some(runtime) = self.client.runtime.as_ref() else {
             return;
         };
-        let requester = self.requester.clone();
+        let requester = self.client.requester.clone();
         let margin = anchor_reorg_margin(network);
         let (tx, rx) = oneshot::channel();
         let task = runtime.spawn(async move {
@@ -1475,7 +1663,7 @@ impl KyotoConn {
 
     /// The node's current tip height, for progress reporting and `init`'s birthday anchor.
     pub async fn tip_height(&self) -> anyhow::Result<u32> {
-        tip_height(self.requester.clone()).await
+        tip_height(self.client.requester.clone()).await
     }
 
     /// The resolved birthday anchor, once the resolution task delivers one - polled by the
@@ -1529,7 +1717,7 @@ impl KyotoConn {
 /// the per-day entry, which is looked up below the birthday for that reason. Scanning
 /// from too early is only slow; this function is what makes "too late" unreachable no
 /// matter what value the constants (or the table) hold.
-fn recovery_floor(network: BitcoinNetwork, birthday: u32) -> HashCheckpoint {
+pub(crate) fn recovery_floor(network: BitcoinNetwork, birthday: u32) -> HashCheckpoint {
     let shipped = match scan_floor(network) {
         None => HashCheckpoint::from_genesis(crate::btc::keys::network(network)),
         Some(floor) if birthday > floor.height => {
@@ -1862,6 +2050,20 @@ fn combine_fee_signals(median: Option<FeeRate>, feefilter: FeeRate) -> (FeeRate,
 
 impl Drop for KyotoConn {
     fn drop(&mut self) {
+        // The resolutions run on the light client's runtime, which `ClientTasks`' drop shuts
+        // down right after this; aborting them first keeps them from acting on a node that is
+        // going away.
+        if let Some((_, task)) = &self.anchor {
+            task.abort();
+        }
+        if let Some((_, task)) = &self.birthday_time {
+            task.abort();
+        }
+    }
+}
+
+impl<U> Drop for ClientTasks<U> {
+    fn drop(&mut self) {
         // Order matters. `shutdown()` asks the node loop to return, which is the polite half;
         // it does not reach the per-peer tasks the node spawned (see `connect`). Shutting the
         // runtime down is what ends those - every task on it is cancelled, so each peer's
@@ -1876,9 +2078,6 @@ impl Drop for KyotoConn {
         self.bridge.abort();
         self.logs.abort();
         if let Some(task) = &self.fee_sampler {
-            task.abort();
-        }
-        if let Some((_, task)) = &self.anchor {
             task.abort();
         }
         if let Some(runtime) = self.runtime.take() {

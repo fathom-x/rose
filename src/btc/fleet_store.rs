@@ -104,7 +104,12 @@ impl FleetStore {
                     changeset TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS fleet_changesets_member
-                    ON fleet_changesets (member, seq);",
+                    ON fleet_changesets (member, seq);
+                CREATE TABLE IF NOT EXISTS fleet_rescans (
+                    member TEXT PRIMARY KEY,
+                    height INTEGER NOT NULL,
+                    hash TEXT NOT NULL
+                );",
             )
             .context("create the fleet tables")
     }
@@ -195,8 +200,45 @@ impl FleetStore {
     /// Delete every row of `member`; returns how many went.
     pub fn purge(&mut self, member: &str) -> anyhow::Result<usize> {
         self.conn
+            .execute("DELETE FROM fleet_rescans WHERE member = ?1", [member])
+            .context("purge a fleet member's pending rescan")?;
+        self.conn
             .execute("DELETE FROM fleet_changesets WHERE member = ?1", [member])
             .context("purge a fleet member")
+    }
+
+    /// A member's pending light-client rescan: the checkpoint its next scan restarts from
+    /// because an update revealed addresses past the scripts the client watched. Kept until
+    /// the rescan completes, so a restart resumes it.
+    pub fn rescan(&self, member: &str) -> anyhow::Result<Option<(u32, String)>> {
+        use rusqlite::OptionalExtension as _;
+        self.conn
+            .query_row(
+                "SELECT height, hash FROM fleet_rescans WHERE member = ?1",
+                [member],
+                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .context("read a fleet member's pending rescan")
+    }
+
+    /// Record a member's pending rescan (see [`Self::rescan`]), replacing any earlier one.
+    pub fn save_rescan(&self, member: &str, height: u32, hash: &str) -> anyhow::Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO fleet_rescans (member, height, hash) VALUES (?1, ?2, ?3)",
+                rusqlite::params![member, height, hash],
+            )
+            .context("record a fleet member's pending rescan")?;
+        Ok(())
+    }
+
+    /// Drop a member's completed rescan.
+    pub fn clear_rescan(&self, member: &str) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM fleet_rescans WHERE member = ?1", [member])
+            .context("clear a fleet member's rescan")?;
+        Ok(())
     }
 }
 

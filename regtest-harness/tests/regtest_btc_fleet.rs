@@ -1,10 +1,12 @@
-//! The Bitcoin fleet, end to end over bitcoind: many watch-only BIP 84 wallets served from
-//! one actor, one bitcoind connection and one store, beside a conventional spending wallet
-//! and its configured watch-only twin.
+//! The Bitcoin fleet, end to end over each chain source: many watch-only BIP 84 wallets served
+//! from one actor, one upstream connection (a bitcoind, or one kyoto light client built with
+//! every member) and one store, beside a conventional spending wallet and its configured
+//! watch-only twin on the same chain source.
 //!
 //! What it pins: manifests in `fleet/btc/wallets.d/` are served as wallets at start; a
 //! block reaches exactly the members it pays (one transaction paying two members included)
-//! and leaves the rest empty; the mempool pass shows a member's receive at 0-conf; a
+//! and leaves the rest empty; the mempool pass (over kyoto, the P2P `[mempool]` feed) shows a
+//! member's receive at 0-conf; a
 //! payment to an address the member never handed out (inside its lookahead) is found;
 //! members refuse sends with Core's -4 and the passphrase pair with -15; a member built
 //! from the spender's xpub reads exactly like the configured watch-only wallet built from
@@ -136,12 +138,31 @@ fn unspent_view(utxos: &Value) -> BTreeSet<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn btc_fleet_serves_many_watch_only_wallets_over_bitcoind() {
+    fleet_flow(BtcBackend::Bitcoind).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn btc_fleet_serves_many_watch_only_wallets_over_kyoto() {
+    fleet_flow(BtcBackend::Kyoto).await;
+}
+
+async fn fleet_flow(backend: BtcBackend) {
     let dir = tempfile::tempdir().expect("tempdir");
     let Some(bitcoind) = provisioned(dir.path()) else {
         return;
     };
-    let node = BitcoinD::start(&bitcoind, &dir.path().join("btcdata")).await;
+    // The P2P feed's BIP 35 snapshots need the node to grant this host `mempool`.
+    let node = BitcoinD::start_with(
+        &bitcoind,
+        &dir.path().join("btcdata"),
+        &["-whitelist=mempool@127.0.0.1"],
+    )
+    .await;
     node.mine(101).await;
+    let fleet_server = match backend {
+        BtcBackend::Bitcoind => format!("bitcoind://127.0.0.1:{}", node.rpc_port),
+        BtcBackend::Kyoto => format!("kyoto://127.0.0.1:{}", node.p2p_port),
+    };
 
     // Key material: one throwaway wallet per member, plus one for the member `createwallet`
     // admits later.
@@ -152,14 +173,11 @@ async fn btc_fleet_serves_many_watch_only_wallets_over_bitcoind() {
     // 1. The daemon: a spender, its configured watch-only sibling, and the fleet.
     let mut rose = RoseBtc::prepare_full(
         dir.path().join("rosedata"),
-        BtcBackend::Bitcoind,
+        backend,
         &node,
         &[SPENDER, VIEW],
         "",
-        &format!(
-            "[fleet.bitcoin]\nenabled = true\nserver = \"bitcoind://127.0.0.1:{}\"\n",
-            node.rpc_port
-        ),
+        &format!("[fleet.bitcoin]\nenabled = true\nserver = \"{fleet_server}\"\n"),
     );
     rose.init_ok(SPENDER, &["--birthday", "0"]);
     let spender_xpub = rose.export_xpub(SPENDER).expect("export-xpub");
@@ -452,5 +470,29 @@ async fn btc_fleet_serves_many_watch_only_wallets_over_bitcoind() {
         .expect_err("a retired member is not served");
     assert_eq!(code, -18);
     rose.wait_wallet_height(&m3, 106).await;
+    assert_eq!(balance(&rose, &m3).await, 1.0);
+
+    // 9. A member that hands out addresses past what the light client watched is owed a
+    //    rescan (over kyoto the client is rebuilt for it); its payments still land.
+    let m7 = member(7);
+    let mut last = String::new();
+    for _ in 0..16 {
+        last = rose
+            .call_wallet(&m7, "getnewaddress", json!([]))
+            .await
+            .expect("member getnewaddress")
+            .as_str()
+            .unwrap()
+            .to_string();
+    }
+    node.mine(1).await;
+    rose.wait_wallet_height(&m7, 107).await;
+    node.call("sendtoaddress", json!([last, 0.4]))
+        .await
+        .expect("pay m07's sixteenth address");
+    node.mine(1).await;
+    rose.wait_wallet_height(&m7, 108).await;
+    rose.wait_wallet_balance(&m7, 0.4).await;
+    rose.wait_wallet_height(&m3, 108).await;
     assert_eq!(balance(&rose, &m3).await, 1.0);
 }

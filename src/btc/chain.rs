@@ -352,14 +352,11 @@ pub fn resolve_for_fleet(config: &crate::config::AppConfig) -> Option<anyhow::Re
     Some(resolve_token(config, network, token))
 }
 
-/// The grammar check `AppConfig::resolve` applies to `[fleet.bitcoin] server`. The fleet
-/// runs over bitcoind only for now, so a kyoto token is refused here rather than at spawn.
+/// The grammar check `AppConfig::resolve` applies to `[fleet.bitcoin] server`: a bitcoind
+/// or a kyoto token, as a configured Bitcoin wallet's `server` takes.
 pub fn check_fleet_server(token: &str, network: BitcoinNetwork) -> anyhow::Result<()> {
     if is_kyoto_token(token) {
-        bail!(
-            "the Bitcoin fleet does not support the kyoto light client yet: point it at a \
-             bitcoind ('bitcoind' or 'bitcoind://host:port')"
-        );
+        return resolve_kyoto_peers(token).map(|_| ());
     }
     resolve(token, network).map(|_| ())
 }

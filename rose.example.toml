@@ -810,8 +810,8 @@ format = "text"
 # ---------------------------------------------------------------------------
 # The Bitcoin counterpart of [fleet], with its own switch: up to a couple hundred
 # watch-only wallets, each a BIP 84 account xpub plus a birthday, served by ONE actor
-# over ONE bitcoind connection and ONE database. Each block is fetched once and
-# applied to every member. Spending stays with the one configured spending wallet.
+# over ONE upstream connection (a bitcoind, or one kyoto light client for every
+# member) and ONE database. Each block is fetched once and applied to every member. Spending stays with the one configured spending wallet.
 # Same EXPERIMENTAL caveat as [fleet]: the manifest format, these keys and the
 # wallet-management RPCs may change in a patch release.
 #
@@ -828,9 +828,11 @@ format = "text"
 # [fleet.bitcoin]
 # enabled = false
 #
-# The fleet's chain source, required when enabled: "bitcoind" (local, standard port)
-# or "bitcoind://host:port", with credentials from [bitcoind]. The kyoto light client
-# is not supported for the fleet yet.
+# The fleet's chain source, required when enabled, in a [wallets.<name>] Bitcoin
+# wallet's grammar: "bitcoind" (local, standard port) or "bitcoind://host:port", with
+# credentials from [bitcoind]; or "kyoto" / "kyoto://ip:port,..." for the BIP-157
+# light client, with 0-conf payments from the [mempool] feed. Over kyoto, fee
+# estimates come from the peers alone and members do not relay sendrawtransaction.
 # server = "bitcoind"
 #
 # manifest_dir = "fleet/btc/wallets.d"

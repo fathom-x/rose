@@ -4948,10 +4948,14 @@ mod tests {
 
             let err = |text: String| format!("{:#}", resolve(&text).unwrap_err());
             assert!(err(format!("{base}[fleet.bitcoin]\nenabled = true\n")).contains("server"),);
-            assert!(err(format!(
-                "{base}[fleet.bitcoin]\nenabled = true\nserver = \"kyoto\"\n"
+            let cfg = resolve(&format!(
+                "{base}[fleet.bitcoin]\nenabled = true\nserver = \"kyoto://127.0.0.1:18444\"\n"
             ))
-            .contains("kyoto"));
+            .unwrap();
+            assert_eq!(
+                cfg.btc_fleet.server.as_deref(),
+                Some("kyoto://127.0.0.1:18444")
+            );
             assert!(err(format!(
                 "{base}[fleet.bitcoin]\nenabled = true\nserver = \"zebra\"\n"
             ))

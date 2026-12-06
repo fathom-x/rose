@@ -504,10 +504,7 @@ fn spawn_btc_fleet(
     }
     let network = crate::coin::BitcoinNetwork::from_environment(config.network, config.btc_testnet);
     let endpoint = match crate::btc::chain::resolve_for_fleet(config) {
-        Some(Ok(crate::btc::chain::BtcEndpoint::Bitcoind(endpoint))) => endpoint,
-        Some(Ok(crate::btc::chain::BtcEndpoint::Kyoto(_))) => {
-            anyhow::bail!("[fleet.bitcoin] server: the Bitcoin fleet runs over bitcoind only")
-        }
+        Some(Ok(endpoint)) => endpoint,
         Some(Err(e)) => return Err(e.context("[fleet.bitcoin] server")),
         None => anyhow::bail!("[fleet.bitcoin] enabled = true needs [fleet.bitcoin] server"),
     };
@@ -538,6 +535,7 @@ fn spawn_btc_fleet(
     let (fleet, handles, task) = crate::btc::fleet::spawn(crate::btc::fleet::BtcFleetConfigRun {
         network,
         endpoint,
+        mempool: config.mempool.clone(),
         manifest_dir: config.btc_fleet.manifest_dir.clone(),
         store_dir: config.btc_fleet.dir.clone(),
         max_members: config.btc_fleet.max_members,

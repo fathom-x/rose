@@ -1342,6 +1342,7 @@ pub fn spawn(
     let upstream = endpoint.as_ref().map(BtcEndpoint::describe);
     let wallet_never_synced = wallet.latest_checkpoint().height() == 0;
     let history_unknown = history_unknown_at_start(seed_history, wallet_never_synced);
+    let reads = WalletReads::new(lookahead, initial_scan, spend_policy.is_some());
     let actor = BtcActor {
         wallet,
         persister,
@@ -1387,11 +1388,8 @@ pub fn spawn(
         rebroadcast_tip: None,
         node_mempool: None,
         rebroadcast_rejections: HashMap::new(),
-        lookahead,
-        initial_scan,
         unconfirmed_since: HashMap::new(),
-        read_view: std::cell::OnceCell::new(),
-        descriptors: std::cell::RefCell::new(HashMap::new()),
+        reads,
         fee_samples: Default::default(),
         sync_interval,
         status_tx,
@@ -1558,10 +1556,6 @@ struct BtcActor {
     /// The last rejection each unconfirmed send drew from bitcoind, for WARN-once logging
     /// (a repeat of the same verdict drops to DEBUG). Pruned to the current candidate set.
     rebroadcast_rejections: HashMap<Txid, String>,
-    /// See [`BtcActorConfig::lookahead`]; needed again by [`BtcActor::reload_wallet`].
-    lookahead: u32,
-    /// See [`BtcActorConfig::initial_scan`]; the floor of the recovery horizon.
-    initial_scan: u32,
     /// See [`BtcActorConfig::allow_sends_without_mempool_view`]; read by [`Self::send_gate`].
     allow_sends_without_mempool_view: bool,
     /// See [`BtcActorConfig::rebroadcast_received`]; read by [`Self::rebroadcast_candidates`].
@@ -1572,14 +1566,8 @@ struct BtcActor {
     /// Kyoto only: the wallet tip at which each once-confirmed received transaction was
     /// first seen unconfirmed again - a reorg unwound it - for [`BtcActor::expire_reorged_receives`].
     unconfirmed_since: HashMap<Txid, u32>,
-    /// The read path's cache, see [`ReadView`]: built on the first read after a change,
-    /// emptied by [`BtcActor::wallet_changed`].
-    read_view: std::cell::OnceCell<ReadView>,
-    /// `listunspent.desc` per key, memoized for the actor's life: a descriptor at an index
-    /// never changes, and deriving one is a secp derivation plus a miniscript parse -
-    /// the per-output cost that remained on `listunspent` once the view existed (150 us
-    /// an output, 1.5 s per call at 10,000). Bounded by the indexes ever listed.
-    descriptors: std::cell::RefCell<HashMap<(KeychainKind, u32), Option<String>>>,
+    /// The read path's caches and the recovery knobs it reports, see [`WalletReads`].
+    reads: WalletReads,
     /// Kyoto only: the peer fee tier's block samples (`crate::btc::fee_samples`), kept
     /// across reconnects; each connection's sampler and estimate refresh them against its
     /// own header chain.
@@ -1764,6 +1752,322 @@ fn build_read_view(wallet: &Wallet, with_outflows: bool) -> ReadView {
         unspent,
         outflows,
     }
+}
+
+/// The read path's state beside a wallet: the [`ReadView`] cache, the `listunspent.desc`
+/// memo, and the two recovery knobs the readouts report. One per wallet, so every read
+/// handler below is a function of a `&Wallet` and this - the wallet actor holds one, and
+/// any other owner of a `Wallet` serves the same reads by holding one beside it.
+pub(crate) struct WalletReads {
+    /// The read path's cache, see [`ReadView`]: built on the first read after a change,
+    /// emptied by [`WalletReads::changed`].
+    read_view: std::cell::OnceCell<ReadView>,
+    /// `listunspent.desc` per key, memoized for the wallet's life: a descriptor at an index
+    /// never changes, and deriving one is a secp derivation plus a miniscript parse -
+    /// the per-output cost that remained on `listunspent` once the view existed (150 us
+    /// an output, 1.5 s per call at 10,000). Bounded by the indexes ever listed.
+    descriptors: std::cell::RefCell<HashMap<(KeychainKind, u32), Option<String>>>,
+    /// Whether the view collects [`ReadView::outflows`]: only a spending policy reads them.
+    with_outflows: bool,
+    /// See [`BtcActorConfig::lookahead`]; needed again whenever the wallet is reloaded.
+    pub(crate) lookahead: u32,
+    /// See [`BtcActorConfig::initial_scan`]; the floor of the recovery horizon.
+    pub(crate) initial_scan: u32,
+}
+
+impl WalletReads {
+    pub(crate) fn new(lookahead: u32, initial_scan: u32, with_outflows: bool) -> WalletReads {
+        WalletReads {
+            read_view: std::cell::OnceCell::new(),
+            descriptors: std::cell::RefCell::new(HashMap::new()),
+            with_outflows,
+            lookahead,
+            initial_scan,
+        }
+    }
+
+    /// The view of `wallet` (see [`ReadView`]), built on first use since the last change.
+    fn view(&self, wallet: &Wallet) -> &ReadView {
+        self.read_view
+            .get_or_init(|| build_read_view(wallet, self.with_outflows))
+    }
+
+    /// Forget the view: the wallet changed. Called at every site that applies a block, an
+    /// update, a sighting or an eviction, or swaps the wallet; a reveal alone changes
+    /// nothing the view holds.
+    pub(crate) fn changed(&mut self) {
+        self.read_view.take();
+    }
+
+    /// See [`BtcRecovery`].
+    pub(crate) fn recovery(&self, wallet: &Wallet) -> BtcRecovery {
+        let index = wallet.spk_index();
+        let issued_through = index.last_revealed_index(KeychainKind::External);
+        // `keychain_outpoints` is ascending by index (one entry per output, so a reused
+        // address repeats, which the walk tolerates).
+        let horizon = recovery_horizon_for(
+            self.initial_scan,
+            index
+                .keychain_outpoints(KeychainKind::External)
+                .map(|(i, _)| i),
+            self.lookahead,
+        );
+        BtcRecovery {
+            initial_scan: self.initial_scan,
+            lookahead: self.lookahead,
+            horizon,
+            issued_through,
+            restorable: issued_through.is_none_or(|issued| issued <= horizon),
+        }
+    }
+
+    /// `getnewaddress`: reveal the next external address. The caller persists the reveal.
+    pub(crate) fn reveal_next_address(&self, wallet: &mut Wallet) -> bdk_wallet::AddressInfo {
+        // The horizon before the reveal: the reveal itself does not move it (only
+        // `initial_scan` and funding do), so an index past it is one a from-seed
+        // restore under today's configuration does not re-derive. The funds are
+        // not lost - the seed controls them, and a restore with `initial_scan`
+        // raised past the index finds them - but the configuration has to say so
+        // before a restore relies on it, which is what the warning is for.
+        let horizon = self.recovery(wallet).horizon;
+        let address = wallet.reveal_next_address(KeychainKind::External);
+        if address.index > horizon {
+            warn!(
+                target: "rose::audit",
+                index = address.index,
+                horizon,
+                "issued an address past the recovery horizon: a restore from seed \
+                 under the current configuration does not look there, so funds \
+                 received at it would be missed by such a restore until \
+                 [wallets.<name>] initial_scan is raised past this index. Raise it \
+                 now, in the configuration a restore will run with (preferred over a \
+                 wide lookahead: a floor is derived once, the lookahead costs every \
+                 block)"
+            );
+        }
+        address
+    }
+
+    /// `getbalances`' buckets. Every bucket on Core's rules, from the same unspent set
+    /// `listunspent` reports: confirmed/immature split on Core's maturity
+    /// ([`coinbase_immature`] - BDK calls a coinbase mature one block earlier), and
+    /// trusted/untrusted on Core's trust rule ([`ReadView::funded`]: an unconfirmed output
+    /// is trusted iff the wallet funded its transaction), which is also what
+    /// `listunspent.safe` says. BDK's own `balance()` trusts the internal keychain
+    /// instead, so an unconfirmed self-payment to an external address read `safe: true` in
+    /// one and `untrusted_pending` in the other.
+    pub(crate) fn balance(&self, wallet: &Wallet) -> BtcBalance {
+        let view = self.view(wallet);
+        let mut balance = BtcBalance::default();
+        for output in &view.unspent {
+            let value = output.txout.value.to_sat();
+            let bucket = match &output.chain_position {
+                bdk_wallet::chain::ChainPosition::Confirmed { .. } => {
+                    if coinbase_immature(wallet, output) {
+                        &mut balance.immature
+                    } else {
+                        &mut balance.confirmed
+                    }
+                }
+                bdk_wallet::chain::ChainPosition::Unconfirmed { .. } => {
+                    if view.funded.contains(&output.outpoint.txid) {
+                        &mut balance.trusted_pending
+                    } else {
+                        &mut balance.untrusted_pending
+                    }
+                }
+            };
+            *bucket += value;
+        }
+        balance
+    }
+
+    /// `listunspent`, from the view.
+    pub(crate) fn list_unspent(&self, wallet: &Wallet) -> Vec<BtcUtxo> {
+        let network = wallet.network();
+        let tip = wallet.latest_checkpoint().height();
+        let view = self.view(wallet);
+        view.unspent
+            .iter()
+            .map(|output| {
+                let confirmations = match &output.chain_position {
+                    bdk_wallet::chain::ChainPosition::Confirmed { anchor, .. } => {
+                        u64::from(tip.saturating_sub(anchor.block_id.height)) + 1
+                    }
+                    bdk_wallet::chain::ChainPosition::Unconfirmed { .. } => 0,
+                };
+                let immature = coinbase_immature(wallet, output);
+                let coinbase = is_coinbase(wallet, output.outpoint.txid);
+                let desc = self.cached_descriptor(wallet, output.keychain, output.derivation_index);
+                BtcUtxo {
+                    txid: output.outpoint.txid.to_string(),
+                    vout: output.outpoint.vout,
+                    amount_sat: output.txout.value.to_sat(),
+                    address: Address::from_script(output.txout.script_pubkey.as_script(), network)
+                        .ok()
+                        .map(|a| a.to_string()),
+                    change: output.keychain == KeychainKind::Internal,
+                    confirmations,
+                    trusted: confirmations > 0 || view.funded.contains(&output.outpoint.txid),
+                    coinbase,
+                    immature,
+                    script_pubkey: output.txout.script_pubkey.to_hex_string(),
+                    desc,
+                }
+            })
+            .collect()
+    }
+
+    /// `getwalletinfo.txcount`, from the view.
+    pub(crate) fn tx_count(&self, wallet: &Wallet) -> usize {
+        self.view(wallet).tx_count
+    }
+
+    /// [`inferred_descriptor`], memoized (see [`WalletReads::descriptors`]).
+    fn cached_descriptor(
+        &self,
+        wallet: &Wallet,
+        keychain: KeychainKind,
+        index: u32,
+    ) -> Option<String> {
+        self.descriptors
+            .borrow_mut()
+            .entry((keychain, index))
+            .or_insert_with(|| inferred_descriptor(wallet, keychain, index))
+            .clone()
+    }
+}
+
+/// Whether `txid` is a coinbase transaction: a graph lookup, not `Wallet::get_tx`, which
+/// canonicalizes the whole graph to find one transaction (every caller here already holds
+/// a canonical output of it).
+fn is_coinbase(wallet: &Wallet, txid: Txid) -> bool {
+    wallet
+        .tx_graph()
+        .get_tx(txid)
+        .is_some_and(|tx| tx.is_coinbase())
+}
+
+/// Core's coinbase maturity rule, for the read path: a reward is immature until its
+/// block has `COINBASE_MATURITY` blocks on top of it - `GetBlocksToMaturity` is
+/// `COINBASE_MATURITY + 1 - depth`, so mature at 101 confirmations, immature at 100.
+/// BDK's `balance()` (`bdk_chain::ChainPosition::is_confirmed_and_spendable`) calls it
+/// mature one block earlier (a spend could enter the *next* block), so the actor
+/// applies this rule itself on `listunspent` and the balance split rather than
+/// inheriting a `getbalances` that disagrees with Core by a block. An unconfirmed
+/// coinbase cannot exist.
+fn coinbase_immature(wallet: &Wallet, output: &bdk_wallet::LocalOutput) -> bool {
+    let bdk_wallet::chain::ChainPosition::Confirmed { anchor, .. } = &output.chain_position else {
+        return false;
+    };
+    let tip = wallet.latest_checkpoint().height();
+    let depth = tip.saturating_sub(anchor.block_id.height) + 1;
+    depth <= COINBASE_MATURITY && is_coinbase(wallet, output.outpoint.txid)
+}
+
+/// `getaddressinfo`'s wallet half: whether `address` is the wallet's, and where it derives.
+pub(crate) fn address_info(wallet: &Wallet, address: &str) -> Result<BtcAddressInfo, RpcError> {
+    match Address::from_str(address).and_then(|a| a.require_network(wallet.network())) {
+        Ok(address) => {
+            let spk = address.script_pubkey();
+            let derivation = wallet.derivation_of_spk(spk.clone());
+            Ok(BtcAddressInfo {
+                is_mine: wallet.is_mine(spk),
+                derivation: derivation
+                    .map(|(keychain, index)| (keychain == KeychainKind::Internal, index)),
+                key: derivation.and_then(|(keychain, index)| key_origin(wallet, keychain, index)),
+            })
+        }
+        Err(_) => Err(RpcError::invalid_address_or_key(format!(
+            "Invalid Bitcoin address: {address}"
+        ))),
+    }
+}
+
+/// `gettransaction`'s wallet half: the record for `txid`, `None` when the wallet holds no
+/// such transaction.
+pub(crate) fn get_transaction(
+    wallet: &Wallet,
+    txid: &str,
+) -> Result<Option<BtcTxRecord>, RpcError> {
+    match Txid::from_str(txid) {
+        Ok(txid) => Ok(wallet.get_tx(txid).map(|wtx| tx_entry(wallet, &wtx, true))),
+        Err(_) => Err(RpcError::invalid_address_or_key(format!(
+            "Invalid txid: {txid}"
+        ))),
+    }
+}
+
+/// Every revealed external address, with every output in the wallet's transaction graph
+/// that pays it. Revealed-but-never-paid addresses come back with no receipts, which is
+/// what lets `listreceivedbyaddress include_empty` enumerate the issued set; nothing
+/// beyond the last revealed index is listed, since the wallet never handed those out.
+pub(crate) fn received_by_address(wallet: &Wallet) -> Vec<BtcAddressReceipts> {
+    let network = wallet.network();
+    let mut by_index: std::collections::BTreeMap<u32, BtcAddressReceipts> = wallet
+        .spk_index()
+        .revealed_keychain_spks(KeychainKind::External)
+        .filter_map(|(index, spk)| {
+            let address = Address::from_script(&spk, network).ok()?.to_string();
+            Some((
+                index,
+                BtcAddressReceipts {
+                    address,
+                    index,
+                    receipts: Vec::new(),
+                },
+            ))
+        })
+        .collect();
+    for wtx in wallet.transactions() {
+        let txid = wtx.tx_node.txid.to_string();
+        let confirmations = match &wtx.chain_position {
+            bdk_wallet::chain::ChainPosition::Confirmed { anchor, .. } => {
+                confirmations_at(wallet, Some(anchor.block_id.height))
+            }
+            bdk_wallet::chain::ChainPosition::Unconfirmed { .. } => 0,
+        };
+        // Core's maturity rule (`coinbase_immature`): under COINBASE_MATURITY + 1 deep.
+        let immature =
+            wtx.tx_node.tx.is_coinbase() && confirmations <= u64::from(COINBASE_MATURITY);
+        for txout in &wtx.tx_node.tx.output {
+            let Some((KeychainKind::External, index)) =
+                wallet.derivation_of_spk(txout.script_pubkey.clone())
+            else {
+                continue;
+            };
+            if let Some(entry) = by_index.get_mut(&index) {
+                entry.receipts.push(BtcReceipt {
+                    txid: txid.clone(),
+                    amount_sat: txout.value.to_sat(),
+                    confirmations,
+                    immature,
+                });
+            }
+        }
+    }
+    by_index.into_values().collect()
+}
+
+/// The two public descriptors the wallet scans with - receiving first, change second -
+/// each with where its keychain stands, stamped with `timestamp`. Public material only: the database holds no
+/// private descriptor, and the seed-derived signer exists only for the duration of a
+/// send.
+pub(crate) fn wallet_descriptors(wallet: &Wallet, timestamp: u64) -> Vec<BtcDescriptor> {
+    let lookahead = wallet.spk_index().lookahead();
+    [KeychainKind::External, KeychainKind::Internal]
+        .into_iter()
+        .map(|keychain| {
+            let next_index = wallet.next_derivation_index(keychain);
+            BtcDescriptor {
+                desc: wallet.public_descriptor(keychain).to_string(),
+                internal: keychain == KeychainKind::Internal,
+                next_index,
+                range_end: next_index.saturating_add(lookahead),
+                timestamp,
+            }
+        })
+        .collect()
 }
 
 /// What `tx` pays to scripts the wallet does not own, in satoshis (the spending policy's
@@ -2338,7 +2642,7 @@ impl BtcActor {
                             let sightings = self.drop_superseded_sightings(event.update);
                             self.wallet.apply_unconfirmed_txs(sightings);
                             // `wallet_changed` by field: the connection is borrowed.
-                            self.read_view.take();
+                            self.reads.changed();
                             // The emitter diffs the node's whole mempool, so nearly every
                             // departure it reports is a foreign transaction the wallet never
                             // held. Retiring those wrote one tombstone row apiece (244
@@ -2397,7 +2701,7 @@ impl BtcActor {
                                     event.connected_to(),
                                 );
                                 // `wallet_changed` by field: the connection is borrowed.
-                                self.read_view.take();
+                                self.reads.changed();
                                 if let Err(e) = applied_block {
                                     return BlockPull::Failed(anyhow::anyhow!(
                                         "apply block {height}: {e}"
@@ -2470,7 +2774,7 @@ impl BtcActor {
                         .map_err(|e| anyhow::anyhow!("apply kyoto update: {e}"))
                         .map(|()| 1usize);
                     // `wallet_changed` by field: the connection is borrowed.
-                    self.read_view.take();
+                    self.reads.changed();
                     if applied.is_ok() {
                         kyoto_delivered = true;
                         // The light client grew its own set by what this update found;
@@ -3226,7 +3530,7 @@ impl BtcActor {
         };
         let load = Wallet::load()
             .check_network(keys::network(self.network))
-            .lookahead(self.lookahead)
+            .lookahead(self.reads.lookahead)
             .descriptor(
                 KeychainKind::External,
                 Some(keys.descriptor(KeychainKind::External)),
@@ -3634,62 +3938,25 @@ impl BtcActor {
 
     /// See [`BtcRecovery`].
     fn recovery(&self) -> BtcRecovery {
-        let index = self.wallet.spk_index();
-        let issued_through = index.last_revealed_index(KeychainKind::External);
-        // `keychain_outpoints` is ascending by index (one entry per output, so a reused
-        // address repeats, which the walk tolerates).
-        let horizon = recovery_horizon_for(
-            self.initial_scan,
-            index
-                .keychain_outpoints(KeychainKind::External)
-                .map(|(i, _)| i),
-            self.lookahead,
-        );
-        BtcRecovery {
-            initial_scan: self.initial_scan,
-            lookahead: self.lookahead,
-            horizon,
-            issued_through,
-            restorable: issued_through.is_none_or(|issued| issued <= horizon),
-        }
-    }
-
-    /// Whether `txid` is a coinbase transaction: a graph lookup, not `Wallet::get_tx`,
-    /// which canonicalizes the whole graph to find one transaction (every caller here
-    /// already holds a canonical output of it).
-    fn is_coinbase(&self, txid: Txid) -> bool {
-        self.wallet
-            .tx_graph()
-            .get_tx(txid)
-            .is_some_and(|tx| tx.is_coinbase())
+        self.reads.recovery(&self.wallet)
     }
 
     /// The read path's view of the wallet (see [`ReadView`]), built on first use since
     /// the last change.
     fn read_view(&self) -> &ReadView {
-        self.read_view
-            .get_or_init(|| build_read_view(&self.wallet, self.spend_policy.is_some()))
+        self.reads.view(&self.wallet)
     }
 
     /// Forget the read view: the wallet changed. Called at every site that applies a
     /// block, an update, a sighting or an eviction, or swaps the wallet; a reveal alone
     /// changes nothing the view holds.
     fn wallet_changed(&mut self) {
-        self.read_view.take();
+        self.reads.changed();
     }
 
     /// See [`ReadView::funded`].
     fn funded_txids(&self) -> &HashSet<Txid> {
         &self.read_view().funded
-    }
-
-    /// [`inferred_descriptor`], memoized (see [`BtcActor::descriptors`]).
-    fn cached_descriptor(&self, keychain: KeychainKind, index: u32) -> Option<String> {
-        self.descriptors
-            .borrow_mut()
-            .entry((keychain, index))
-            .or_insert_with(|| inferred_descriptor(&self.wallet, keychain, index))
-            .clone()
     }
 
     /// Drop mempool sightings of transactions the wallet holds as *replaced by one of its own
@@ -3737,7 +4004,7 @@ impl BtcActor {
         self.read_view()
             .unspent
             .iter()
-            .filter(|output| self.coinbase_immature(output))
+            .filter(|output| coinbase_immature(&self.wallet, output))
             .map(|output| output.outpoint)
             .collect()
     }
@@ -3760,52 +4027,10 @@ impl BtcActor {
             .collect()
     }
 
-    /// Core's coinbase maturity rule, for the read path: a reward is immature until its
-    /// block has `COINBASE_MATURITY` blocks on top of it - `GetBlocksToMaturity` is
-    /// `COINBASE_MATURITY + 1 - depth`, so mature at 101 confirmations, immature at 100.
-    /// BDK's `balance()` (`bdk_chain::ChainPosition::is_confirmed_and_spendable`) calls it
-    /// mature one block earlier (a spend could enter the *next* block), so the actor
-    /// applies this rule itself on `listunspent` and the balance split rather than
-    /// inheriting a `getbalances` that disagrees with Core by a block. An unconfirmed
-    /// coinbase cannot exist.
-    fn coinbase_immature(&self, output: &bdk_wallet::LocalOutput) -> bool {
-        let bdk_wallet::chain::ChainPosition::Confirmed { anchor, .. } = &output.chain_position
-        else {
-            return false;
-        };
-        let depth = self.tip_height().saturating_sub(anchor.block_id.height) + 1;
-        depth <= COINBASE_MATURITY && self.is_coinbase(output.outpoint.txid)
-    }
-
-    fn confirmations(&self, anchor_height: Option<u32>) -> u64 {
-        confirmations_at(&self.wallet, anchor_height)
-    }
-
     async fn handle(&mut self, cmd: BtcCommand) {
         match cmd {
             BtcCommand::NewAddress { reply } => {
-                // The horizon before the reveal: the reveal itself does not move it (only
-                // `initial_scan` and funding do), so an index past it is one a from-seed
-                // restore under today's configuration does not re-derive. The funds are
-                // not lost - the seed controls them, and a restore with `initial_scan`
-                // raised past the index finds them - but the configuration has to say so
-                // before a restore relies on it, which is what the warning is for.
-                let horizon = self.recovery().horizon;
-                let address = self.wallet.reveal_next_address(KeychainKind::External);
-                if address.index > horizon {
-                    warn!(
-                        target: "rose::audit",
-                        index = address.index,
-                        horizon,
-                        "issued an address past the recovery horizon: a restore from seed \
-                         under the current configuration does not look there, so funds \
-                         received at it would be missed by such a restore until \
-                         [wallets.<name>] initial_scan is raised past this index. Raise it \
-                         now, in the configuration a restore will run with (preferred over a \
-                         wide lookahead: a floor is derived once, the lookahead costs every \
-                         block)"
-                    );
-                }
+                let address = self.reads.reveal_next_address(&mut self.wallet);
                 let result = self
                     .wallet
                     .persist(&mut self.persister)
@@ -3820,100 +4045,13 @@ impl BtcActor {
                 let _ = reply.send(Ok(self.spend_policy_status()));
             }
             BtcCommand::Balance { reply } => {
-                // Every bucket on Core's rules, from the same unspent set `listunspent`
-                // reports: confirmed/immature split on Core's maturity (`coinbase_immature`
-                // - BDK calls a coinbase mature one block earlier), and trusted/untrusted
-                // on Core's trust rule (`funded_txids`: an unconfirmed output is trusted
-                // iff the wallet funded its transaction), which is also what
-                // `listunspent.safe` says. BDK's own `balance()` trusts the internal
-                // keychain instead, so an unconfirmed self-payment to an external address
-                // read `safe: true` in one and `untrusted_pending` in the other.
-                let view = self.read_view();
-                let mut balance = BtcBalance::default();
-                for output in &view.unspent {
-                    let value = output.txout.value.to_sat();
-                    let bucket = match &output.chain_position {
-                        bdk_wallet::chain::ChainPosition::Confirmed { .. } => {
-                            if self.coinbase_immature(output) {
-                                &mut balance.immature
-                            } else {
-                                &mut balance.confirmed
-                            }
-                        }
-                        bdk_wallet::chain::ChainPosition::Unconfirmed { .. } => {
-                            if view.funded.contains(&output.outpoint.txid) {
-                                &mut balance.trusted_pending
-                            } else {
-                                &mut balance.untrusted_pending
-                            }
-                        }
-                    };
-                    *bucket += value;
-                }
-                let _ = reply.send(Ok(balance));
+                let _ = reply.send(Ok(self.reads.balance(&self.wallet)));
             }
             BtcCommand::ListUnspent { reply } => {
-                let network = self.wallet.network();
-                let tip = self.tip_height();
-                let view = self.read_view();
-                let utxos = view
-                    .unspent
-                    .iter()
-                    .map(|output| {
-                        let confirmations = match &output.chain_position {
-                            bdk_wallet::chain::ChainPosition::Confirmed { anchor, .. } => {
-                                u64::from(tip.saturating_sub(anchor.block_id.height)) + 1
-                            }
-                            bdk_wallet::chain::ChainPosition::Unconfirmed { .. } => 0,
-                        };
-                        let immature = self.coinbase_immature(output);
-                        let coinbase = self.is_coinbase(output.outpoint.txid);
-                        let desc = self.cached_descriptor(output.keychain, output.derivation_index);
-                        BtcUtxo {
-                            txid: output.outpoint.txid.to_string(),
-                            vout: output.outpoint.vout,
-                            amount_sat: output.txout.value.to_sat(),
-                            address: Address::from_script(
-                                output.txout.script_pubkey.as_script(),
-                                network,
-                            )
-                            .ok()
-                            .map(|a| a.to_string()),
-                            change: output.keychain == KeychainKind::Internal,
-                            confirmations,
-                            trusted: confirmations > 0
-                                || view.funded.contains(&output.outpoint.txid),
-                            coinbase,
-                            immature,
-                            script_pubkey: output.txout.script_pubkey.to_hex_string(),
-                            desc,
-                        }
-                    })
-                    .collect();
-                let _ = reply.send(Ok(utxos));
+                let _ = reply.send(Ok(self.reads.list_unspent(&self.wallet)));
             }
             BtcCommand::AddressInfo { address, reply } => {
-                let result = match Address::from_str(&address)
-                    .and_then(|a| a.require_network(self.wallet.network()))
-                {
-                    Ok(address) => {
-                        let spk = address.script_pubkey();
-                        let derivation = self.wallet.derivation_of_spk(spk.clone());
-                        Ok(BtcAddressInfo {
-                            is_mine: self.wallet.is_mine(spk),
-                            derivation: derivation.map(|(keychain, index)| {
-                                (keychain == KeychainKind::Internal, index)
-                            }),
-                            key: derivation.and_then(|(keychain, index)| {
-                                key_origin(&self.wallet, keychain, index)
-                            }),
-                        })
-                    }
-                    Err(_) => Err(RpcError::invalid_address_or_key(format!(
-                        "Invalid Bitcoin address: {address}"
-                    ))),
-                };
-                let _ = reply.send(result);
+                let _ = reply.send(address_info(&self.wallet, &address));
             }
             BtcCommand::Send {
                 recipients,
@@ -3969,22 +4107,13 @@ impl BtcActor {
                 let _ = reply.send(result);
             }
             BtcCommand::TxCount { reply } => {
-                let _ = reply.send(Ok(self.read_view().tx_count));
+                let _ = reply.send(Ok(self.reads.tx_count(&self.wallet)));
             }
             BtcCommand::GetTransaction { txid, reply } => {
-                let result = match Txid::from_str(&txid) {
-                    Ok(txid) => Ok(self
-                        .wallet
-                        .get_tx(txid)
-                        .map(|wtx| tx_entry(&self.wallet, &wtx, true))),
-                    Err(_) => Err(RpcError::invalid_address_or_key(format!(
-                        "Invalid txid: {txid}"
-                    ))),
-                };
-                let _ = reply.send(result);
+                let _ = reply.send(get_transaction(&self.wallet, &txid));
             }
             BtcCommand::ReceivedByAddress { reply } => {
-                let _ = reply.send(Ok(self.received_by_address()));
+                let _ = reply.send(Ok(received_by_address(&self.wallet)));
             }
             BtcCommand::Descriptors { reply } => {
                 let _ = reply.send(Ok(self.descriptors()));
@@ -4002,83 +4131,17 @@ impl BtcActor {
         }
     }
 
-    /// Every revealed external address, with every output in the wallet's transaction graph
-    /// that pays it. Revealed-but-never-paid addresses come back with no receipts, which is
-    /// what lets `listreceivedbyaddress include_empty` enumerate the issued set; nothing
-    /// beyond the last revealed index is listed, since the wallet never handed those out.
-    fn received_by_address(&self) -> Vec<BtcAddressReceipts> {
-        let network = self.wallet.network();
-        let mut by_index: std::collections::BTreeMap<u32, BtcAddressReceipts> = self
-            .wallet
-            .spk_index()
-            .revealed_keychain_spks(KeychainKind::External)
-            .filter_map(|(index, spk)| {
-                let address = Address::from_script(&spk, network).ok()?.to_string();
-                Some((
-                    index,
-                    BtcAddressReceipts {
-                        address,
-                        index,
-                        receipts: Vec::new(),
-                    },
-                ))
-            })
-            .collect();
-        for wtx in self.wallet.transactions() {
-            let txid = wtx.tx_node.txid.to_string();
-            let confirmations = match &wtx.chain_position {
-                bdk_wallet::chain::ChainPosition::Confirmed { anchor, .. } => {
-                    self.confirmations(Some(anchor.block_id.height))
-                }
-                bdk_wallet::chain::ChainPosition::Unconfirmed { .. } => 0,
-            };
-            // Core's maturity rule (`coinbase_immature`): under COINBASE_MATURITY + 1 deep.
-            let immature =
-                wtx.tx_node.tx.is_coinbase() && confirmations <= u64::from(COINBASE_MATURITY);
-            for txout in &wtx.tx_node.tx.output {
-                let Some((KeychainKind::External, index)) =
-                    self.wallet.derivation_of_spk(txout.script_pubkey.clone())
-                else {
-                    continue;
-                };
-                if let Some(entry) = by_index.get_mut(&index) {
-                    entry.receipts.push(BtcReceipt {
-                        txid: txid.clone(),
-                        amount_sat: txout.value.to_sat(),
-                        confirmations,
-                        immature,
-                    });
-                }
-            }
-        }
-        by_index.into_values().collect()
-    }
-
-    /// The two public descriptors the wallet scans with - receiving first, change second -
-    /// each with where its keychain stands. Public material only: the database holds no
-    /// private descriptor, and the seed-derived signer exists only for the duration of a
-    /// send.
+    /// The two public descriptors the wallet scans with, see [`wallet_descriptors`]; the
+    /// timestamp is the birthday block's time when known, else the recorded birthday's day.
     fn descriptors(&self) -> Vec<BtcDescriptor> {
-        let lookahead = self.wallet.spk_index().lookahead();
-        [KeychainKind::External, KeychainKind::Internal]
-            .into_iter()
-            .map(|keychain| {
-                let next_index = self.wallet.next_derivation_index(keychain);
-                BtcDescriptor {
-                    desc: self.wallet.public_descriptor(keychain).to_string(),
-                    internal: keychain == KeychainKind::Internal,
-                    next_index,
-                    range_end: next_index.saturating_add(lookahead),
-                    timestamp: self
-                        .birthday_block_time
-                        .or(self.birthday_time)
-                        .unwrap_or_else(|| {
-                            crate::btc::birthdays::day_start_for_height(self.network, self.birthday)
-                                .unwrap_or(0)
-                        }),
-                }
-            })
-            .collect()
+        let timestamp = self
+            .birthday_block_time
+            .or(self.birthday_time)
+            .unwrap_or_else(|| {
+                crate::btc::birthdays::day_start_for_height(self.network, self.birthday)
+                    .unwrap_or(0)
+            });
+        wallet_descriptors(&self.wallet, timestamp)
     }
 
     /// The upstream's fee rate for a send, in whichever dialect is connected.

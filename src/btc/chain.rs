@@ -340,6 +340,36 @@ pub fn resolve_for_wallet(
         .as_deref()
         .or(config.bitcoind.server.as_deref())
         .unwrap_or("bitcoind");
+    resolve_token(config, network, token)
+}
+
+/// The Bitcoin fleet's endpoint: `[fleet.bitcoin] server`, resolved exactly as a wallet's
+/// (same grammar, `[bitcoind]` credentials, cleartext gate). `None` when no server is set,
+/// which resolve refuses for an enabled fleet.
+pub fn resolve_for_fleet(config: &crate::config::AppConfig) -> Option<anyhow::Result<BtcEndpoint>> {
+    let token = config.btc_fleet.server.as_deref()?;
+    let network = BitcoinNetwork::from_environment(config.network, config.btc_testnet);
+    Some(resolve_token(config, network, token))
+}
+
+/// The grammar check `AppConfig::resolve` applies to `[fleet.bitcoin] server`. The fleet
+/// runs over bitcoind only for now, so a kyoto token is refused here rather than at spawn.
+pub fn check_fleet_server(token: &str, network: BitcoinNetwork) -> anyhow::Result<()> {
+    if is_kyoto_token(token) {
+        bail!(
+            "the Bitcoin fleet does not support the kyoto light client yet: point it at a \
+             bitcoind ('bitcoind' or 'bitcoind://host:port')"
+        );
+    }
+    resolve(token, network).map(|_| ())
+}
+
+/// A server token, resolved against `config`'s credentials and gate settings.
+fn resolve_token(
+    config: &crate::config::AppConfig,
+    network: BitcoinNetwork,
+    token: &str,
+) -> anyhow::Result<BtcEndpoint> {
     // The light client carries no credentials and no cleartext gate, so it shares none of the
     // bitcoind branch's endpoint state, and it keeps nothing on disk.
     if is_kyoto_token(token) {

@@ -104,6 +104,20 @@ project adheres to [Semantic Versioning](https://semver.org).
 
 ### Added
 
+- **A Bitcoin fleet (`[fleet.bitcoin]`, EXPERIMENTAL, off by default).** Up to a couple hundred
+  watch-only Bitcoin wallets, each a BIP 84 account xpub plus a birthday in a manifest under
+  `<datadir>/fleet/btc/wallets.d/`, served by one actor over one bitcoind connection and one
+  database (`<datadir>/fleet/btc/bdk/`). Each block is fetched once and applied to every
+  member; the database and each member's in-memory chain are thinned so neither grows with
+  every block. `createwallet` takes an `"xpub"` (with `"birthday"`, optionally `"lookahead"`
+  and `"initial_scan"`) in its options to add a member at runtime, and `loadwallet`,
+  `unloadwallet` and `listwalletdir` serve Bitcoin members beside the Zcash fleet's. Removing a
+  member is deleting its manifest and restarting. `[fleet.bitcoin] server` names the fleet's
+  bitcoind; the kyoto light client is not supported for the fleet yet. `[fleet.bitcoin]
+  max_members` (default 200) caps the member count. A member added with a birthday far below
+  the others' tip makes every member report syncing until the scan from it reaches the tip.
+- **`waitforsync` on Bitcoin wallets**, with the Zcash response shape: `synced` once the
+  wallet is at its upstream's tip.
 - **`/status` breaks a drain pass down further.** `enhance_totals` gains `parse_ms` (the parse of
   fetched transactions, previously billed to `upstream_ms`), `requests_db_ms` (of `requests_ms`, the
   wallet read alone), `pass_tail_ms` (the pending-set filter, backlog summary and publish after a

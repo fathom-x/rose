@@ -77,12 +77,12 @@ use crate::wallet::SharedSeed;
 use bdk_wallet::bitcoin::constants::COINBASE_MATURITY;
 
 /// Command channel depth; matches the Zcash actor's order of magnitude.
-const COMMAND_BUFFER: usize = 64;
+pub(crate) const COMMAND_BUFFER: usize = 64;
 
 /// Blocks applied per sync pass before the loop returns to service queued commands, so a
 /// deep initial sync doesn't starve sends and reads (`sync_step` is one-batch-per-call,
 /// like the Zcash engine's).
-const SYNC_BLOCKS_PER_PASS: usize = 512;
+pub(crate) const SYNC_BLOCKS_PER_PASS: usize = 512;
 
 /// The confirmation target for wallet-built sends: handed to bitcoind's `estimatesmartfee`,
 /// and read as `crate::btc::fees::TARGET_BLOCKS` from each HTTP fee oracle on the kyoto
@@ -506,7 +506,7 @@ pub struct MempoolFeedStatus {
     pub snapshot_progress: Option<SnapshotProgress>,
 }
 
-enum BtcCommand {
+pub(crate) enum BtcCommand {
     NewAddress {
         reply: oneshot::Sender<Result<String, RpcError>>,
     },
@@ -708,7 +708,7 @@ pub struct BtcWalletHandle {
     /// kyoto peer set); `None` for an offline wallet with no upstream. `/status` reports it
     /// as `server`, beside the Zcash wallets' zebra endpoint.
     pub upstream: Option<String>,
-    cmd_tx: mpsc::Sender<BtcCommand>,
+    route: CommandRoute,
     status_rx: watch::Receiver<BtcSyncStatus>,
     /// The actor's seed custody, shared so `walletlock` can zeroize it without waiting on
     /// the command queue (a sync pass can hold the actor for a while). `Some` only for an
@@ -720,16 +720,64 @@ pub struct BtcWalletHandle {
     unlock_rx: watch::Receiver<i64>,
 }
 
+/// Where a handle's commands go: the wallet's own actor, or the Bitcoin fleet's actor with
+/// the member's index (members are only ever added, so an index stays valid).
+#[derive(Clone, Debug)]
+enum CommandRoute {
+    Actor(mpsc::Sender<BtcCommand>),
+    Fleet {
+        tx: mpsc::Sender<crate::btc::fleet::FleetCommand>,
+        member: usize,
+    },
+}
+
 impl BtcWalletHandle {
+    /// A handle for a Bitcoin fleet member: watch-only, unencrypted, served by the fleet's
+    /// actor under the member index `member`.
+    pub(crate) fn fleet_member(
+        name: String,
+        network: BitcoinNetwork,
+        birthday: u32,
+        upstream: Option<String>,
+        tx: mpsc::Sender<crate::btc::fleet::FleetCommand>,
+        member: usize,
+        status_rx: watch::Receiver<BtcSyncStatus>,
+    ) -> BtcWalletHandle {
+        // Never published: a member has no seed to unlock.
+        let (_, unlock_rx) = watch::channel(0);
+        BtcWalletHandle {
+            name,
+            network,
+            has_seed: false,
+            encrypted: false,
+            birthday,
+            birthday_time: crate::btc::birthdays::day_start_for_height(network, birthday),
+            upstream,
+            route: CommandRoute::Fleet { tx, member },
+            status_rx,
+            seed: None,
+            unlock_rx,
+        }
+    }
+
     async fn dispatch<T>(
         &self,
         make: impl FnOnce(oneshot::Sender<Result<T, RpcError>>) -> BtcCommand,
     ) -> Result<T, RpcError> {
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(make(tx))
-            .await
-            .map_err(|_| RpcError::misc("wallet actor is not running"))?;
+        let sent = match &self.route {
+            CommandRoute::Actor(cmd_tx) => cmd_tx.send(make(tx)).await.is_ok(),
+            CommandRoute::Fleet { tx: fleet, member } => fleet
+                .send(crate::btc::fleet::FleetCommand::Member {
+                    member: *member,
+                    cmd: make(tx),
+                })
+                .await
+                .is_ok(),
+        };
+        if !sent {
+            return Err(RpcError::misc("wallet actor is not running"));
+        }
         rx.await
             .map_err(|_| RpcError::misc("wallet actor dropped the reply"))?
     }
@@ -924,12 +972,25 @@ impl BtcWalletHandle {
         self.status_rx.borrow().clone()
     }
 
+    /// A receiver of the actor's published sync status, for a caller that waits on it.
+    pub fn subscribe_status(&self) -> watch::Receiver<BtcSyncStatus> {
+        self.status_rx.clone()
+    }
+
     /// Whether the wallet's actor task is still servicing commands. False once the task has
     /// ended (a panic, or shutdown): every command then fails with "wallet actor is not
     /// running", and `/readyz` reports the wallet `actor_down` rather than ready on a
     /// status snapshot the dead task can no longer refresh.
     pub fn actor_alive(&self) -> bool {
-        !self.cmd_tx.is_closed()
+        match &self.route {
+            CommandRoute::Actor(cmd_tx) => !cmd_tx.is_closed(),
+            CommandRoute::Fleet { tx, .. } => !tx.is_closed(),
+        }
+    }
+
+    /// Whether this handle is a Bitcoin fleet member's.
+    pub fn is_fleet_member(&self) -> bool {
+        matches!(self.route, CommandRoute::Fleet { .. })
     }
 }
 
@@ -1407,7 +1468,7 @@ pub fn spawn(
             birthday_time: birthday_time
                 .or_else(|| crate::btc::birthdays::day_start_for_height(network, birthday)),
             upstream,
-            cmd_tx,
+            route: CommandRoute::Actor(cmd_tx),
             status_rx,
             seed: handle_seed,
             unlock_rx,
@@ -1438,10 +1499,10 @@ enum Conn {
     Kyoto(KyotoConn),
 }
 
-type BitcoindEmitter = Emitter<Arc<bdk_bitcoind_rpc::bitcoincore_rpc::Client>>;
+pub(crate) type BitcoindEmitter = Emitter<Arc<bdk_bitcoind_rpc::bitcoincore_rpc::Client>>;
 
 /// What the mempool-pass thread hands back: the emitter it borrowed and the pass's result.
-type MempoolPass = (
+pub(crate) type MempoolPass = (
     BitcoindEmitter,
     Result<bdk_bitcoind_rpc::MempoolEvent, bdk_bitcoind_rpc::bitcoincore_rpc::Error>,
 );
@@ -1578,7 +1639,7 @@ struct BtcActor {
     shutdown: watch::Receiver<bool>,
 }
 
-fn status_of(
+pub(crate) fn status_of(
     wallet: &Wallet,
     conn_state: BtcConnState,
     birthday_anchor: Option<&(u32, bdk_wallet::bitcoin::BlockHash)>,
@@ -1600,6 +1661,41 @@ fn status_of(
     }
 }
 
+/// `estimatesmartfee` from a bitcoind, at `target` in the requested mode, with the
+/// test-network flat-curve rule (see [`crate::btc::chain::fee_curve_is_flat`]). Blocking.
+pub(crate) fn bitcoind_fee_estimate(
+    rpc: &BitcoindRpc,
+    network: BitcoinNetwork,
+    target: u16,
+    conservative: Option<bool>,
+) -> anyhow::Result<Option<bdk_wallet::bitcoin::FeeRate>> {
+    let rate = rpc.estimate_fee_rate_blocking(target, conservative)?;
+    // A test network's estimator can be broken while staying under the
+    // sanity ceiling (testnet4: 361 sat/vB at every target). A
+    // flat curve there is "no estimate", which the send's test-network
+    // fallback prices at 1 sat/vB. Mainnet keeps its answer: a missing
+    // estimate there refuses the send, and its estimator is sane.
+    if rate.is_none() || network == BitcoinNetwork::Main {
+        return Ok(rate);
+    }
+    use crate::btc::chain::{fee_curve_is_flat, FEE_CURVE_LONG_TARGET, FEE_CURVE_SHORT_TARGET};
+    let short = rpc.estimate_fee_rate_blocking(FEE_CURVE_SHORT_TARGET, conservative)?;
+    let long = rpc.estimate_fee_rate_blocking(FEE_CURVE_LONG_TARGET, conservative)?;
+    if let (Some(short), Some(long)) = (short, long) {
+        if fee_curve_is_flat(short, long) {
+            warn!(
+                short_sat_per_kwu = short.to_sat_per_kwu(),
+                long_sat_per_kwu = long.to_sat_per_kwu(),
+                "the node's fee estimate is flat across targets, which a \
+                 working estimator never is above the floor; treating it as \
+                 no estimate on this test network"
+            );
+            return Ok(None);
+        }
+    }
+    Ok(rate)
+}
+
 /// The feed's next event, or never when there is no feed - so the actor's idle `select!`
 /// can name the branch unconditionally (its guard skips it when `feed` is `None`).
 async fn feed_next(feed: &mut Option<MempoolFeed>) -> Option<FeedEvent> {
@@ -1609,7 +1705,7 @@ async fn feed_next(feed: &mut Option<MempoolFeed>) -> Option<FeedEvent> {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2222,7 +2318,7 @@ fn tx_entry(wallet: &Wallet, wtx: &bdk_wallet::WalletTx<'_>, with_hex: bool) -> 
 /// then up to `count`. Every transaction is positioned (cheap), only those inside the
 /// window are built, and a record at either boundary carries just the entries within
 /// it - so the cost of a page is the page, not the history.
-fn tx_history(wallet: &Wallet, count: usize, skip: usize) -> Vec<BtcTxRecord> {
+pub(crate) fn tx_history(wallet: &Wallet, count: usize, skip: usize) -> Vec<BtcTxRecord> {
     let mut positioned: Vec<(u64, u64, usize, Txid)> = wallet
         .transactions()
         .map(|wtx| {
@@ -2427,7 +2523,7 @@ fn warn_no_mempool_view(rebuild: MempoolRebuild, allow_sends_without_mempool_vie
 /// not hold (reorged away, or below its checkpoints: the Zcash handler's rule, so a poller
 /// feeding back a stale cursor re-reads rather than wedging) - plus every unconfirmed one,
 /// oldest first; and the cursor block `target_confirmations` deep.
-fn since_block(
+pub(crate) fn since_block(
     wallet: &Wallet,
     since: Option<BlockHash>,
     target_confirmations: u32,
@@ -4170,35 +4266,7 @@ impl BtcActor {
             Some(Conn::Bitcoind { rpc, .. }) => {
                 let network = self.network;
                 return tokio::task::block_in_place(|| {
-                    let rate = rpc.estimate_fee_rate_blocking(target, conservative)?;
-                    // A test network's estimator can be broken while staying under the
-                    // sanity ceiling (testnet4: 361 sat/vB at every target). A
-                    // flat curve there is "no estimate", which the send's test-network
-                    // fallback prices at 1 sat/vB. Mainnet keeps its answer: a missing
-                    // estimate there refuses the send, and its estimator is sane.
-                    if rate.is_none() || network == BitcoinNetwork::Main {
-                        return Ok(rate);
-                    }
-                    use crate::btc::chain::{
-                        fee_curve_is_flat, FEE_CURVE_LONG_TARGET, FEE_CURVE_SHORT_TARGET,
-                    };
-                    let short =
-                        rpc.estimate_fee_rate_blocking(FEE_CURVE_SHORT_TARGET, conservative)?;
-                    let long =
-                        rpc.estimate_fee_rate_blocking(FEE_CURVE_LONG_TARGET, conservative)?;
-                    if let (Some(short), Some(long)) = (short, long) {
-                        if fee_curve_is_flat(short, long) {
-                            warn!(
-                                short_sat_per_kwu = short.to_sat_per_kwu(),
-                                long_sat_per_kwu = long.to_sat_per_kwu(),
-                                "the node's fee estimate is flat across targets, which a \
-                                 working estimator never is above the floor; treating it as \
-                                 no estimate on this test network"
-                            );
-                            return Ok(None);
-                        }
-                    }
-                    Ok(rate)
+                    bitcoind_fee_estimate(rpc, network, target, conservative)
                 })
                 .map(|rate| rate.map(|rate| (rate, "estimatesmartfee")));
             }

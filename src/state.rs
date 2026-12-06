@@ -46,6 +46,9 @@ pub struct AppState {
     /// than pretending to work.
     #[cfg(feature = "zcash")]
     pub fleet: Option<Arc<crate::fleet::FleetManager>>,
+    /// The Bitcoin fleet (`[fleet.bitcoin]`), for the same RPCs. `None` when it is disabled.
+    #[cfg(feature = "bitcoin")]
+    pub btc_fleet: Option<Arc<crate::btc::fleet::BtcFleet>>,
 }
 
 impl AppState {

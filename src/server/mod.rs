@@ -454,6 +454,8 @@ mod tests {
             mempool: Default::default(),
             #[cfg(feature = "zcash")]
             fleet: Default::default(),
+            #[cfg(feature = "bitcoin")]
+            btc_fleet: Default::default(),
             rpc: rpc.clone(),
             keys: KeysConfig {
                 age_identity: None,
@@ -502,6 +504,8 @@ mod tests {
                 operations: Arc::new(crate::operations::OperationRegistry::new()),
                 #[cfg(feature = "zcash")]
                 fleet: None,
+                #[cfg(feature = "bitcoin")]
+                btc_fleet: None,
                 #[cfg(feature = "zcash")]
                 spend_limits: crate::config::SpendLimits::new(
                     &crate::config::SpendConfig::default(),

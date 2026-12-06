@@ -6,6 +6,8 @@
 //! `wallet_methods` because that was the only handler module; they live here now so the
 //! Bitcoin sub-table can keep using them in a build that compiles no Zcash engine at all.
 
+use std::time::Duration;
+
 use serde_json::Value;
 
 use crate::error::RpcError;
@@ -86,6 +88,23 @@ pub(crate) fn walletpassphrase_args(req: &RpcRequest) -> Result<(Passphrase, i64
         Passphrase::from(passphrase.to_owned()),
         timeout.min(MAX_UNLOCK_TIMEOUT_SECS),
     ))
+}
+
+/// Parse a `waitfor*` timeout argument: milliseconds, with an omitted/null/`0` value meaning
+/// "wait indefinitely" (Bitcoin Core's convention). Follows Core's argument taxonomy - a
+/// non-integer is a type error (-3), and a negative timeout is the `-1` "Negative timeout" Core
+/// raises before waiting at all.
+pub(crate) fn wait_timeout(req: &RpcRequest, i: usize) -> Result<Option<Duration>, RpcError> {
+    let millis = match req.param(i) {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_i64().ok_or_else(|| {
+            RpcError::type_error("Timeout must be an integer number of milliseconds")
+        })?,
+    };
+    if millis < 0 {
+        return Err(RpcError::misc("Negative timeout"));
+    }
+    Ok((millis > 0).then(|| Duration::from_millis(millis as u64)))
 }
 
 #[cfg(test)]

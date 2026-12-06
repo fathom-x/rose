@@ -144,14 +144,33 @@ pub fn fleet_path_conflict(
     wallets: &BTreeMap<String, WalletEntry>,
     fleet: &FleetConfig,
 ) -> Option<(String, PathBuf, PathBuf)> {
+    fleet_paths_conflict(wallets, &[&fleet.manifest_dir, &fleet.dir])
+}
+
+/// [`fleet_path_conflict`] over any fleet's directories: the Bitcoin fleet's
+/// ([`BtcFleetConfig`]) are checked the same way.
+pub fn fleet_paths_conflict(
+    wallets: &BTreeMap<String, WalletEntry>,
+    fleet_paths: &[&PathBuf],
+) -> Option<(String, PathBuf, PathBuf)> {
     for (name, entry) in wallets {
-        for fleet_path in [&fleet.manifest_dir, &fleet.dir] {
+        for fleet_path in fleet_paths {
             if fleet_path.starts_with(&entry.dir) || entry.dir.starts_with(fleet_path) {
-                return Some((name.clone(), entry.dir.clone(), fleet_path.clone()));
+                return Some((name.clone(), entry.dir.clone(), (*fleet_path).clone()));
             }
         }
     }
     None
+}
+
+/// Where the Bitcoin fleet's database lives by default: `<datadir>/fleet/btc/bdk`.
+///
+/// One store for every member, not a shard series: the Bitcoin fleet runs its members in one
+/// actor over one connection, so there is no per-shard scan domain to keep apart. The `bdk`
+/// level is the engine's, as [`Coin::engine_dir`] names it for a wallet.
+#[cfg(feature = "bitcoin")]
+pub fn btc_fleet_store_dir(datadir: &Path) -> PathBuf {
+    fleet_coin_dir(datadir, Coin::Bitcoin).join(Coin::Bitcoin.engine_dir())
 }
 
 /// Where the wallet-storage engine's own files live: `<wallet dir>/zec/lrz` for Zcash, holding
@@ -270,6 +289,9 @@ pub struct AppConfig {
     /// `[fleet]` - monitoring many watch-only wallets in this one daemon.
     #[cfg(feature = "zcash")]
     pub fleet: FleetConfig,
+    /// `[fleet.bitcoin]` - the same for watch-only Bitcoin wallets.
+    #[cfg(feature = "bitcoin")]
+    pub btc_fleet: BtcFleetConfig,
 }
 
 /// The fleet's root directory, relative to the datadir ([`fleet_root`]).
@@ -347,6 +369,46 @@ impl Default for FleetConfig {
             coin: Coin::Zcash,
             shard_size: DEFAULT_FLEET_SHARD_SIZE,
             cohort_depth: DEFAULT_FLEET_COHORT_DEPTH,
+        }
+    }
+}
+
+/// The Bitcoin fleet's default member cap ([`BtcFleetConfig::max_members`]).
+pub const DEFAULT_BTC_FLEET_MAX_MEMBERS: usize = 200;
+
+/// `[fleet.bitcoin]` - monitoring many watch-only Bitcoin wallets in one daemon.
+///
+/// **Experimental, and off unless [`BtcFleetConfig::enabled`] says otherwise**, with the same
+/// no-compatibility caveat as the Zcash fleet for the manifest format, these keys and the
+/// management RPCs. Every member is a BIP 84 account xpub plus a birthday; the members share
+/// one actor, one upstream connection and one database. Independent of `[fleet] enabled`.
+#[cfg(feature = "bitcoin")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtcFleetConfig {
+    /// Run the Bitcoin fleet at all (`[fleet.bitcoin] enabled`, default `false`).
+    pub enabled: bool,
+    /// The fleet's chain source, in the grammar of `[wallets.<name>] server` for a Bitcoin
+    /// wallet, with credentials from `[bitcoind]`. Required when enabled.
+    pub server: Option<String>,
+    /// Directory of per-wallet manifests (absolute after resolution); defaults to
+    /// [`fleet_manifest_dir`] for Bitcoin.
+    pub manifest_dir: PathBuf,
+    /// Directory holding the fleet's database (absolute after resolution); defaults to
+    /// [`btc_fleet_store_dir`].
+    pub dir: PathBuf,
+    /// The most members the fleet serves; a manifest past it is refused.
+    pub max_members: usize,
+}
+
+#[cfg(feature = "bitcoin")]
+impl Default for BtcFleetConfig {
+    fn default() -> Self {
+        BtcFleetConfig {
+            enabled: false,
+            server: None,
+            manifest_dir: fleet_manifest_dir(Path::new(""), Coin::Bitcoin),
+            dir: btc_fleet_store_dir(Path::new("")),
+            max_members: DEFAULT_BTC_FLEET_MAX_MEMBERS,
         }
     }
 }
@@ -2009,19 +2071,38 @@ struct ConfigFile {
     pools: Option<PoolsFile>,
     health: Option<HealthFile>,
     log: Option<LogFile>,
-    #[cfg(feature = "zcash")]
+    /// `[fleet]`: its own keys are the Zcash fleet's, and `[fleet.bitcoin]` is the Bitcoin
+    /// fleet's. Each half exists only in a build carrying its engine, so a build without one
+    /// refuses that engine's keys as unknown fields.
     fleet: Option<FleetFile>,
 }
 
-#[cfg(feature = "zcash")]
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FleetFile {
+    #[cfg(feature = "zcash")]
     enabled: Option<bool>,
+    #[cfg(feature = "zcash")]
+    manifest_dir: Option<PathBuf>,
+    #[cfg(feature = "zcash")]
+    dir: Option<PathBuf>,
+    #[cfg(feature = "zcash")]
+    shard_size: Option<usize>,
+    #[cfg(feature = "zcash")]
+    cohort_depth: Option<u32>,
+    #[cfg(feature = "bitcoin")]
+    bitcoin: Option<BtcFleetFile>,
+}
+
+#[cfg(feature = "bitcoin")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BtcFleetFile {
+    enabled: Option<bool>,
+    server: Option<String>,
     manifest_dir: Option<PathBuf>,
     dir: Option<PathBuf>,
-    shard_size: Option<usize>,
-    cohort_depth: Option<u32>,
+    max_members: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3666,14 +3747,7 @@ impl AppConfig {
             max_scan_lag: health_file.max_scan_lag.unwrap_or(4),
         };
 
-        #[cfg(feature = "zcash")]
-        let fleet_file = file.fleet.unwrap_or(FleetFile {
-            enabled: None,
-            manifest_dir: None,
-            dir: None,
-            shard_size: None,
-            cohort_depth: None,
-        });
+        let fleet_file = file.fleet.unwrap_or_default();
         #[cfg(feature = "zcash")]
         // The fleet is Zcash's, like every wallet this build serves. Both defaults sit under the
         // datadir's coin directory; an override is taken verbatim, so an operator's path keeps
@@ -3718,6 +3792,52 @@ impl AppConfig {
                 );
             }
         }
+        #[cfg(feature = "bitcoin")]
+        let btc_fleet = {
+            let file = fleet_file.bitcoin.unwrap_or_default();
+            let btc_fleet = BtcFleetConfig {
+                enabled: file.enabled.unwrap_or(false),
+                server: file.server,
+                manifest_dir: file
+                    .manifest_dir
+                    .map(|p| datadir.join(p))
+                    .unwrap_or_else(|| fleet_manifest_dir(&datadir, Coin::Bitcoin)),
+                dir: file
+                    .dir
+                    .map(|p| datadir.join(p))
+                    .unwrap_or_else(|| btc_fleet_store_dir(&datadir)),
+                max_members: file.max_members.unwrap_or(DEFAULT_BTC_FLEET_MAX_MEMBERS),
+            };
+            if btc_fleet.max_members == 0 {
+                anyhow::bail!("[fleet.bitcoin] max_members must be at least 1");
+            }
+            if let Some(token) = &btc_fleet.server {
+                let net = crate::coin::BitcoinNetwork::from_environment(network, btc_testnet);
+                crate::btc::chain::check_fleet_server(token, net)
+                    .map_err(|e| anyhow::anyhow!("[fleet.bitcoin] server: {e:#}"))?;
+            }
+            if btc_fleet.enabled {
+                if btc_fleet.server.is_none() {
+                    anyhow::bail!(
+                        "[fleet.bitcoin] enabled = true needs [fleet.bitcoin] server: the \
+                         fleet's one chain source, e.g. \"bitcoind\" or \
+                         \"bitcoind://host:port\""
+                    );
+                }
+                if let Some((name, wallet_path, fleet_path)) =
+                    fleet_paths_conflict(&wallets, &[&btc_fleet.manifest_dir, &btc_fleet.dir])
+                {
+                    anyhow::bail!(
+                        "wallet '{name}' has its data directory at {}, which overlaps the \
+                         Bitcoin fleet's {}. Rename the wallet, or point [wallets.{name}] dir \
+                         (or the [fleet.bitcoin] manifest_dir/dir) somewhere else",
+                        wallet_path.display(),
+                        fleet_path.display(),
+                    );
+                }
+            }
+            btc_fleet
+        };
 
         let log_file = file.log.unwrap_or(LogFile {
             level: None,
@@ -3768,6 +3888,8 @@ impl AppConfig {
             log,
             #[cfg(feature = "zcash")]
             fleet,
+            #[cfg(feature = "bitcoin")]
+            btc_fleet,
         })
     }
 }
@@ -4777,6 +4899,88 @@ mod tests {
         assert_eq!(f.trust_own_transactions, Some(false));
         let f: SpendFile = toml::from_str("trust_own_transactions = true").unwrap();
         assert_eq!(f.trust_own_transactions, Some(true));
+    }
+
+    /// `[fleet.bitcoin]`: off by default, `server` required when enabled and checked by the
+    /// wallet grammar, kyoto refused, a zero cap refused, the path overlap refused only while
+    /// enabled, and the table is the Bitcoin engine's alone.
+    #[test]
+    #[cfg(feature = "cli")]
+    fn the_bitcoin_fleet_table_is_validated_in_resolve() {
+        use clap::Parser as _;
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("rose.toml");
+        let resolve = |text: &str| {
+            std::fs::write(&conf, text).unwrap();
+            let cli = Cli::parse_from(["rose", "--conf", conf.to_str().unwrap()]);
+            AppConfig::resolve(&cli)
+        };
+        let base = "network = \"regtest\"\ndatadir = \"/d\"\n";
+
+        #[cfg(not(feature = "bitcoin"))]
+        {
+            let err = resolve(&format!("{base}[fleet.bitcoin]\nenabled = true\n")).unwrap_err();
+            assert!(format!("{err:#}").contains("bitcoin"), "{err:#}");
+        }
+        #[cfg(feature = "bitcoin")]
+        {
+            let cfg = resolve(base).unwrap();
+            assert_eq!(
+                cfg.btc_fleet,
+                BtcFleetConfig {
+                    manifest_dir: PathBuf::from("/d/fleet/btc/wallets.d"),
+                    dir: PathBuf::from("/d/fleet/btc/bdk"),
+                    ..BtcFleetConfig::default()
+                }
+            );
+            let cfg = resolve(&format!(
+                "{base}[fleet.bitcoin]\nenabled = true\nserver = \"bitcoind://10.0.0.2:18443\"\n\
+                 max_members = 50\nmanifest_dir = \"m\"\n"
+            ))
+            .unwrap();
+            assert!(cfg.btc_fleet.enabled);
+            assert_eq!(
+                cfg.btc_fleet.server.as_deref(),
+                Some("bitcoind://10.0.0.2:18443")
+            );
+            assert_eq!(cfg.btc_fleet.max_members, 50);
+            assert_eq!(cfg.btc_fleet.manifest_dir, PathBuf::from("/d/m"));
+
+            let err = |text: String| format!("{:#}", resolve(&text).unwrap_err());
+            assert!(err(format!("{base}[fleet.bitcoin]\nenabled = true\n")).contains("server"),);
+            assert!(err(format!(
+                "{base}[fleet.bitcoin]\nenabled = true\nserver = \"kyoto\"\n"
+            ))
+            .contains("kyoto"));
+            assert!(err(format!(
+                "{base}[fleet.bitcoin]\nenabled = true\nserver = \"zebra\"\n"
+            ))
+            .contains("invalid server"));
+            assert!(err(format!(
+                "{base}[fleet.bitcoin]\nserver = \"bitcoind\"\nmax_members = 0\n"
+            ))
+            .contains("max_members"));
+            assert!(err(format!(
+                "{base}[fleet.bitcoin]\nenabled = true\nshard_size = 3\n"
+            ))
+            .contains("unknown field"));
+            // A wallet called `fleet` overlaps the fleet's tree: refused only while enabled.
+            let wallet = "[wallets.fleet]\ncoin = \"bitcoin\"\n";
+            resolve(&format!(
+                "{base}{wallet}[fleet.bitcoin]\nserver = \"bitcoind\"\n"
+            ))
+            .unwrap();
+            assert!(err(format!(
+                "{base}{wallet}[fleet.bitcoin]\nenabled = true\nserver = \"bitcoind\"\n"
+            ))
+            .contains("overlaps the Bitcoin fleet"));
+        }
+        // The Zcash fleet's keys are the Zcash engine's alone.
+        #[cfg(not(feature = "zcash"))]
+        {
+            let err = resolve(&format!("{base}[fleet]\nenabled = true\n")).unwrap_err();
+            assert!(format!("{err:#}").contains("unknown field"), "{err:#}");
+        }
     }
 
     #[cfg(feature = "zcash")]

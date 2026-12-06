@@ -30,6 +30,8 @@ pub mod chain;
 pub mod derive;
 pub mod fee_samples;
 pub mod fees;
+pub mod fleet;
+pub mod fleet_store;
 pub mod keys;
 pub mod kyoto;
 pub mod mempool_feed;

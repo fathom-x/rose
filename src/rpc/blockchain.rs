@@ -21,6 +21,7 @@ use tokio::time::Instant;
 use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
 
 use crate::error::RpcError;
+use crate::rpc::params::wait_timeout;
 use crate::server::jsonrpc::RpcRequest;
 use crate::state::AppState;
 use crate::wallet::read;
@@ -248,23 +249,6 @@ const WAIT_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// best (fully-scanned) block, both when the wait was satisfied and when it timed out.
 fn wait_result(height: u32, hash: Option<String>) -> Value {
     json!({ "hash": hash.unwrap_or_default(), "height": height })
-}
-
-/// Parse a `waitfor*` timeout argument: milliseconds, with an omitted/null/`0` value meaning
-/// "wait indefinitely" (Bitcoin Core's convention). Follows Core's argument taxonomy - a
-/// non-integer is a type error (-3), and a negative timeout is the `-1` "Negative timeout" Core
-/// raises before waiting at all.
-fn wait_timeout(req: &RpcRequest, i: usize) -> Result<Option<Duration>, RpcError> {
-    let millis = match req.param(i) {
-        None | Some(Value::Null) => 0,
-        Some(v) => v.as_i64().ok_or_else(|| {
-            RpcError::type_error("Timeout must be an integer number of milliseconds")
-        })?,
-    };
-    if millis < 0 {
-        return Err(RpcError::misc("Negative timeout"));
-    }
-    Ok((millis > 0).then(|| Duration::from_millis(millis as u64)))
 }
 
 /// Drive a `waitfor*` wait: re-evaluate `satisfied` against the wallet's best (fully-scanned)

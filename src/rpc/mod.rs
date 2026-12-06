@@ -285,7 +285,7 @@ const METHOD_COINS: &[(&str, MethodCoins)] = &[
     ("waitfornewblock", MethodCoins::Only(ZCASH_ONLY)),
     ("waitforblock", MethodCoins::Only(ZCASH_ONLY)),
     ("waitforblockheight", MethodCoins::Only(ZCASH_ONLY)),
-    ("waitforsync", MethodCoins::Only(ZCASH_ONLY)),
+    ("waitforsync", MethodCoins::Only(ZCASH_AND_BITCOIN)),
     // Utility
     ("validateaddress", MethodCoins::Only(ZCASH_AND_BITCOIN)),
     ("estimatesmartfee", MethodCoins::Only(ZCASH_AND_BITCOIN)),

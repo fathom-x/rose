@@ -435,6 +435,16 @@ impl PreparedNode {
             }
         };
 
+        // The Bitcoin fleet: watch-only xpub wallets in one actor over one connection.
+        #[cfg(feature = "bitcoin")]
+        let btc_fleet = match spawn_btc_fleet(&config, &shutdown_tx, &registry, &mut actor_tasks) {
+            Ok(fleet) => fleet,
+            Err(e) => {
+                stop_actors(&shutdown_tx, actor_tasks).await;
+                return Err(e);
+            }
+        };
+
         if registry.is_empty() {
             anyhow::bail!(
                 "no usable wallets; run `{prog} init` (datadir: {})",
@@ -465,6 +475,8 @@ impl PreparedNode {
             operations: Arc::new(crate::operations::OperationRegistry::new()),
             #[cfg(feature = "zcash")]
             fleet: fleet.clone(),
+            #[cfg(feature = "bitcoin")]
+            btc_fleet,
             #[cfg(feature = "zcash")]
             spend_limits,
         };
@@ -475,6 +487,77 @@ impl PreparedNode {
             _datadir_lock: Some(self.datadir_lock),
         })
     }
+}
+
+/// Spawn the Bitcoin fleet (`[fleet.bitcoin]`): load its manifests, refuse a name another
+/// wallet already answers at, and start its actor. `None` when the fleet is disabled; an
+/// enabled fleet with no manifests still starts, so `createwallet` can add the first member.
+#[cfg(feature = "bitcoin")]
+fn spawn_btc_fleet(
+    config: &AppConfig,
+    shutdown_tx: &tokio::sync::watch::Sender<bool>,
+    registry: &WalletRegistry,
+    actor_tasks: &mut Vec<(String, tokio::task::JoinHandle<()>)>,
+) -> anyhow::Result<Option<Arc<crate::btc::fleet::BtcFleet>>> {
+    if !config.btc_fleet.enabled {
+        return Ok(None);
+    }
+    let network = crate::coin::BitcoinNetwork::from_environment(config.network, config.btc_testnet);
+    let endpoint = match crate::btc::chain::resolve_for_fleet(config) {
+        Some(Ok(crate::btc::chain::BtcEndpoint::Bitcoind(endpoint))) => endpoint,
+        Some(Ok(crate::btc::chain::BtcEndpoint::Kyoto(_))) => {
+            anyhow::bail!("[fleet.bitcoin] server: the Bitcoin fleet runs over bitcoind only")
+        }
+        Some(Err(e)) => return Err(e.context("[fleet.bitcoin] server")),
+        None => anyhow::bail!("[fleet.bitcoin] enabled = true needs [fleet.bitcoin] server"),
+    };
+    endpoint
+        .preflight()
+        .map_err(|e| e.context("[fleet.bitcoin] server"))?;
+    let (manifests, skipped) =
+        crate::btc::fleet::load_manifests(&config.btc_fleet.manifest_dir, network)?;
+    for skip in &skipped {
+        warn!(
+            "Bitcoin fleet manifest {} is not being served: {}",
+            skip.path.display(),
+            skip.reason
+        );
+    }
+    for manifest in &manifests {
+        if config.wallets.contains_key(&manifest.name) || registry.contains(&manifest.name) {
+            anyhow::bail!(
+                "Bitcoin fleet wallet '{}' collides with another wallet of the same name (a \
+                 [wallets.{}] entry or a Zcash fleet wallet): both would be served at \
+                 /wallet/{}. Rename one of them.",
+                manifest.name,
+                manifest.name,
+                manifest.name
+            );
+        }
+    }
+    let (fleet, handles, task) = crate::btc::fleet::spawn(crate::btc::fleet::BtcFleetConfigRun {
+        network,
+        endpoint,
+        manifest_dir: config.btc_fleet.manifest_dir.clone(),
+        store_dir: config.btc_fleet.dir.clone(),
+        max_members: config.btc_fleet.max_members,
+        manifests,
+        any_skipped: !skipped.is_empty(),
+        sync_interval: Duration::from_secs(config.sync.interval_secs),
+        reconnect_base: Duration::from_secs(config.backend.reconnect_base_secs),
+        reconnect_max: Duration::from_secs(config.backend.reconnect_max_secs),
+        shutdown: shutdown_tx.subscribe(),
+    })?;
+    info!(
+        wallets = handles.len(),
+        skipped = skipped.len(),
+        "loaded the Bitcoin fleet"
+    );
+    for handle in handles {
+        registry.insert(CoinWallet::Bitcoin(handle));
+    }
+    actor_tasks.push(("btc-fleet".to_string(), task));
+    Ok(Some(fleet))
 }
 
 /// Spawn the fleet: one shard actor per group of manifested view wallets, each serving all of
@@ -1075,6 +1158,8 @@ pub(crate) mod testutil {
             operations: Arc::new(crate::operations::OperationRegistry::new()),
             #[cfg(feature = "zcash")]
             fleet: None,
+            #[cfg(feature = "bitcoin")]
+            btc_fleet: None,
             #[cfg(feature = "zcash")]
             spend_limits: crate::config::SpendLimits::new(&crate::config::SpendConfig::default()),
         })
@@ -1156,6 +1241,8 @@ pub(crate) mod testutil {
             mempool: Default::default(),
             #[cfg(feature = "zcash")]
             fleet: Default::default(),
+            #[cfg(feature = "bitcoin")]
+            btc_fleet: Default::default(),
             rpc,
             keys: KeysConfig {
                 age_identity: None,

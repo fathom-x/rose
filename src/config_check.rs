@@ -107,6 +107,8 @@ pub fn inspect(config: &AppConfig) -> Vec<Finding> {
     check_paths(config, &mut findings);
     #[cfg(feature = "zcash")]
     check_fleet(config, &mut findings);
+    #[cfg(feature = "bitcoin")]
+    check_btc_fleet(config, &mut findings);
 
     findings
 }
@@ -165,6 +167,69 @@ fn check_fleet(config: &AppConfig, findings: &mut Vec<Finding>) {
          wallet can wait behind the oldest member of its shard; and a wallet cannot be removed \
          from a shard once imported",
         config.fleet.manifest_dir.display()
+    )));
+}
+
+/// The Bitcoin fleet (`[fleet.bitcoin]`): the same findings as the Zcash fleet's, plus its
+/// endpoint's preflight (the daemon's own) and the member cap.
+#[cfg(feature = "bitcoin")]
+fn check_btc_fleet(config: &AppConfig, findings: &mut Vec<Finding>) {
+    let fleet = &config.btc_fleet;
+    let network = crate::coin::BitcoinNetwork::from_environment(config.network, config.btc_testnet);
+    let manifests = crate::btc::fleet::load_manifests(&fleet.manifest_dir, network)
+        .map(|(members, _)| members.len())
+        .unwrap_or(0);
+    if !fleet.enabled {
+        if let Some((name, wallet_path, fleet_path)) =
+            crate::config::fleet_paths_conflict(&config.wallets, &[&fleet.manifest_dir, &fleet.dir])
+        {
+            findings.push(Finding::warning(format!(
+                "wallet '{name}' has its data directory at {}, which overlaps the Bitcoin \
+                 fleet's {}. Harmless while [fleet.bitcoin] enabled is false, but setting it \
+                 true would make rose refuse to start",
+                wallet_path.display(),
+                fleet_path.display(),
+            )));
+        }
+        if manifests > 0 {
+            findings.push(Finding::warning(format!(
+                "{manifests} Bitcoin fleet manifest(s) in {} are not being served: \
+                 [fleet.bitcoin] enabled is false, so the directory is never read",
+                fleet.manifest_dir.display()
+            )));
+        }
+        return;
+    }
+    if let Some(Err(e)) | Some(Ok(Err(e))) = crate::btc::chain::resolve_for_fleet(config)
+        .map(|endpoint| endpoint.map(|endpoint| endpoint.preflight()))
+    {
+        findings.push(Finding::error(format!("[fleet.bitcoin] server: {e:#}")));
+    }
+    if fleet.max_members > crate::config::DEFAULT_BTC_FLEET_MAX_MEMBERS {
+        findings.push(Finding::warning(format!(
+            "[fleet.bitcoin] max_members = {} is above {}: every block is applied to every \
+             member in one actor, so the cost of a block grows with the member count, and \
+             nothing past {} has been measured",
+            fleet.max_members,
+            crate::config::DEFAULT_BTC_FLEET_MAX_MEMBERS,
+            crate::config::DEFAULT_BTC_FLEET_MAX_MEMBERS,
+        )));
+    }
+    if manifests > fleet.max_members {
+        findings.push(Finding::error(format!(
+            "{} holds {manifests} Bitcoin fleet manifests but [fleet.bitcoin] max_members is \
+             {}: the daemon refuses to start",
+            fleet.manifest_dir.display(),
+            fleet.max_members
+        )));
+    }
+    findings.push(Finding::warning(format!(
+        "[fleet.bitcoin] is enabled and is EXPERIMENTAL: the manifest format, the \
+         [fleet.bitcoin] keys and the wallet-management RPCs may change in a patch release. {} \
+         holds the members' account xpubs and is written at runtime - back it up. Known \
+         limitation: a member admitted with a birthday far below the fleet's tip makes every \
+         member report syncing until the scan from it reaches the tip",
+        fleet.manifest_dir.display()
     )));
 }
 

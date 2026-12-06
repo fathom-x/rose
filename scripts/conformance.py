@@ -245,9 +245,35 @@ def s_waitfor(ctx):
     # waitforblock watches the tip for one hash: either it is still the tip, or the chain moved on.
     w = rpc.call("waitforblock", best, 250)
     ck("waitforblock(tip) returns that block", w["hash"] == best or w["height"] > count, f"{w} vs {best}@{count}")
+    try:
+        rpc.call("waitforblockheight")
+        ck("waitforblockheight without a height raises", False)
+    except JSONRPCException as e:
+        ck("waitforblockheight without a height -> code -1", e.code == -1, e.code)
+    try:
+        rpc.call("waitforblockheight", "soon")
+        ck("waitforblockheight non-integer height raises", False)
+    except JSONRPCException as e:
+        ck("waitforblockheight non-integer height -> code -3", e.code == -3, e.code)
+    try:
+        rpc.call("waitfornewblock", -1)
+        ck("negative timeout raises", False)
+    except JSONRPCException as e:
+        ck("negative timeout -> code -1", e.code == -1, e.code)
+    try:
+        rpc.call("waitforblock", "xyz", 250)
+        ck("waitforblock bad hash raises", False)
+    except JSONRPCException as e:
+        ck("waitforblock bad hash -> code -8", e.code == -8, e.code)
+
+
+@section("waitforsync (extension)", *BOTH)
+def s_waitforsync(ctx):
+    rpc, ck = ctx.rpc, ctx.ck
     # waitforsync is rose's extension: it answers the *other* half of "caught up" - whether the
     # transaction-enhancement backlog has drained, which is what makes memos readable. The
-    # daemon under test is synced, so this returns promptly with synced=True.
+    # daemon under test is synced, so this returns promptly with synced=True. A Bitcoin wallet
+    # answers the same shape: synced once at the upstream's tip, with no backlog to drain.
     w = rpc.call("waitforsync", 30_000)
     ck("waitforsync returns the sync-state shape",
        isinstance(w, dict)
@@ -287,26 +313,6 @@ def s_waitfor(ctx):
         ck("waitforsync non-integer timeout raises", False)
     except JSONRPCException as e:
         ck("waitforsync non-integer timeout -> code -3", e.code == -3, e.code)
-    try:
-        rpc.call("waitforblockheight")
-        ck("waitforblockheight without a height raises", False)
-    except JSONRPCException as e:
-        ck("waitforblockheight without a height -> code -1", e.code == -1, e.code)
-    try:
-        rpc.call("waitforblockheight", "soon")
-        ck("waitforblockheight non-integer height raises", False)
-    except JSONRPCException as e:
-        ck("waitforblockheight non-integer height -> code -3", e.code == -3, e.code)
-    try:
-        rpc.call("waitfornewblock", -1)
-        ck("negative timeout raises", False)
-    except JSONRPCException as e:
-        ck("negative timeout -> code -1", e.code == -1, e.code)
-    try:
-        rpc.call("waitforblock", "xyz", 250)
-        ck("waitforblock bad hash raises", False)
-    except JSONRPCException as e:
-        ck("waitforblock bad hash -> code -8", e.code == -8, e.code)
 
 
 @section("control methods", *BOTH)

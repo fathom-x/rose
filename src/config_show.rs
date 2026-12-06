@@ -435,6 +435,22 @@ pub fn render(config: &AppConfig) -> String {
         kv(&mut s, "cohort_depth", config.fleet.cohort_depth);
     }
 
+    #[cfg(feature = "bitcoin")]
+    {
+        table(&mut s, "fleet.bitcoin");
+        kv(&mut s, "enabled", config.btc_fleet.enabled);
+        if let Some(server) = &config.btc_fleet.server {
+            kv(&mut s, "server", str_val(server));
+        }
+        kv(
+            &mut s,
+            "manifest_dir",
+            path_val(&config.btc_fleet.manifest_dir),
+        );
+        kv(&mut s, "dir", path_val(&config.btc_fleet.dir));
+        kv(&mut s, "max_members", config.btc_fleet.max_members);
+    }
+
     table(&mut s, "log");
     kv(&mut s, "level", str_val(&config.log.level));
     kv(&mut s, "format", str_val(&config.log.format));

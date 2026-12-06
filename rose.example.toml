@@ -804,3 +804,38 @@ format = "text"
 # a new shard instead of joining. See the placement limitation above - this bounds
 # how far one arrival can drag a shard back, but it does not bound the total spread.
 # cohort_depth = 10000
+
+# ---------------------------------------------------------------------------
+# [fleet.bitcoin] - EXPERIMENTAL. Many watch-only Bitcoin wallets in one daemon.
+# ---------------------------------------------------------------------------
+# The Bitcoin counterpart of [fleet], with its own switch: up to a couple hundred
+# watch-only wallets, each a BIP 84 account xpub plus a birthday, served by ONE actor
+# over ONE bitcoind connection and ONE database. Each block is fetched once and
+# applied to every member. Spending stays with the one configured spending wallet.
+# Same EXPERIMENTAL caveat as [fleet]: the manifest format, these keys and the
+# wallet-management RPCs may change in a patch release.
+#
+# A manifest is `<manifest_dir>/<name>.toml` holding `xpub = "[fp/84'/0'/0']xpub..."`
+# (or a bare xpub) and `birthday = <height>`, optionally `lookahead` and
+# `initial_scan` as on a [wallets.<name>] Bitcoin wallet. `createwallet` with an
+# "xpub" in its options writes one at runtime. Removing a member is deleting its
+# manifest and restarting. The manifests hold xpubs: privacy-sensitive, not
+# funds-sensitive - back them up.
+#
+# Known limitation: a member added with a birthday far below the others' tip makes
+# the one connection walk back from it, and every member reports syncing meanwhile.
+#
+# [fleet.bitcoin]
+# enabled = false
+#
+# The fleet's chain source, required when enabled: "bitcoind" (local, standard port)
+# or "bitcoind://host:port", with credentials from [bitcoind]. The kyoto light client
+# is not supported for the fleet yet.
+# server = "bitcoind"
+#
+# manifest_dir = "fleet/btc/wallets.d"
+# dir = "fleet/btc/bdk"
+#
+# The most members the fleet serves; createwallet past it is refused, and more
+# manifests than this refuse startup.
+# max_members = 200

@@ -733,6 +733,34 @@ attested deployment the baked config is in the measurement. Not yet: the Zcash e
 section is refused on a Zcash wallet), per-credential policies, approver signatures.
 Live: `regtest_btc_spend_policy.rs`, over bitcoind (the check is chain-source independent).
 
+## The Bitcoin fleet (`[fleet.bitcoin]`, `fleet.rs`, `fleet_store.rs`)
+
+Experimental and off by default. Many watch-only BIP 84 wallets (an account xpub and a
+birthday each, one manifest per wallet under `fleet/btc/wallets.d/`) served by one actor over
+one bitcoind connection. A member is a plain `bdk_wallet::Wallet` keyed in the one database
+by its external descriptor's id; its reads are the same `WalletReads` and free functions a
+configured wallet's actor uses, so a member answers every read RPC as an `init --xpub`
+wallet with the same xpub would. Sends, `bumpfee` and `abandontransaction` refuse as a
+watch-only wallet does; `sendrawtransaction` relays through the fleet's node without
+recording anything.
+
+- **One emitter for every member.** It starts from the chain of the synced member with the
+  lowest tip (cut below the lowest new member's birthday), and each block goes to every member
+  whose tip is below it, or that holds a different hash at that height inside its dense
+  window (a reorg). A block that does not connect to a member's chain is applied through the
+  emitter's whole checkpoint chain first.
+- **One mempool pass per tip**, offered to every member; BDK keeps what is relevant to each.
+  Evictions go to the members that hold the transaction.
+- **Thinning.** A chain-only change is written once a member's tip crosses a multiple of 144
+  blocks (anything else at once), keeping removals, anchor heights and the top 144 heights; a
+  load merges a member's rows, keeps genesis, every anchor height and the top 144, and
+  compacts the rows to one. Every 4,320 blocks the actor reloads every member through that
+  load, which bounds the in-memory chains. An anchor height is never dropped: BDK reads a
+  transaction whose anchor height is missing from the chain as unconfirmed.
+- **Not yet:** the kyoto light client (resolve refuses it), a catch-up connection that keeps
+  a deep-birthday arrival from holding every member at `syncing`, and descriptor (non-BIP 84)
+  manifests.
+
 ## Not yet implemented
 
 Everything here is refused with a clear error rather than silently ignored or half-done:

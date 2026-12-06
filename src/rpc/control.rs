@@ -77,7 +77,7 @@ pub(crate) fn listwallets(state: &AppState) -> Result<Value, RpcError> {
 /// Beside `listwallets` for the same reason it is: the configured-wallet half reads the
 /// config and touches no wallet, so every build serves it - a bitcoin-only rose answered
 /// method-not-found here after the engine gate landed, which `conformance.py`'s shared
-/// "wallets" section (both coins) trips on. Only the fleet half, which is Zcash's, is gated.
+/// "wallets" section (both coins) trips on. Each fleet's half is gated on its engine.
 pub(crate) fn listwalletdir(state: &AppState) -> Result<Value, RpcError> {
     let mut names: Vec<String> = state.config.wallets.keys().cloned().collect();
     #[allow(unused_mut)]
@@ -97,6 +97,23 @@ pub(crate) fn listwalletdir(state: &AppState) -> Result<Value, RpcError> {
             // must not make listing the rest fail - that is exactly when this RPC is being used.
             Err(e) => {
                 tracing::warn!("listwalletdir: reading the fleet manifests: {e:#}");
+                warnings.push(format!("{}: {e:#}", fleet.manifest_dir().display()));
+            }
+        }
+    }
+    #[cfg(feature = "bitcoin")]
+    if let Some(fleet) = &state.btc_fleet {
+        match crate::btc::fleet::load_manifests(fleet.manifest_dir(), fleet.network()) {
+            Ok((members, skipped)) => {
+                names.extend(members.into_iter().map(|m| m.name));
+                warnings.extend(
+                    skipped
+                        .into_iter()
+                        .map(|s| format!("{}: {}", s.path.display(), s.reason)),
+                );
+            }
+            Err(e) => {
+                tracing::warn!("listwalletdir: reading the Bitcoin fleet manifests: {e:#}");
                 warnings.push(format!("{}: {e:#}", fleet.manifest_dir().display()));
             }
         }
@@ -165,13 +182,24 @@ pub(crate) async fn createwallet(state: &AppState, params: &[Value]) -> Result<V
     let ufvk = options
         .get("ufvk")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            RpcError::invalid_parameter(
-                "createwallet requires a \"ufvk\" in its options object (param 8): a monitored \
-                 Zcash wallet is defined by the viewing key it is given",
-            )
-        })?
-        .to_string();
+        .map(str::to_string);
+    let xpub = options
+        .get("xpub")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if ufvk.is_some() && xpub.is_some() {
+        return Err(RpcError::invalid_parameter(
+            "createwallet takes a \"ufvk\" (a Zcash wallet) or an \"xpub\" (a Bitcoin wallet) \
+             in its options object, not both",
+        ));
+    }
+    if ufvk.is_none() && xpub.is_none() {
+        return Err(RpcError::invalid_parameter(
+            "createwallet requires a \"ufvk\" (a Zcash wallet) or an \"xpub\" (a BIP 84 \
+             account xpub, a Bitcoin wallet) in its options object (param 8): a monitored \
+             wallet is defined by the viewing key it is given",
+        ));
+    }
     let birthday = options
         .get("birthday")
         .and_then(|v| v.as_u64())
@@ -183,6 +211,56 @@ pub(crate) async fn createwallet(state: &AppState, params: &[Value]) -> Result<V
         })?;
     let birthday = u32::try_from(birthday)
         .map_err(|_| RpcError::invalid_parameter("birthday is not a block height"))?;
+
+    if let Some(xpub) = xpub {
+        let optional_height = |key: &str| -> Result<Option<u32>, RpcError> {
+            match options.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .map(Some)
+                    .ok_or_else(|| {
+                        RpcError::invalid_parameter(format!("{key} must be a non-negative integer"))
+                    }),
+            }
+        };
+        let lookahead = optional_height("lookahead")?;
+        let initial_scan = optional_height("initial_scan")?;
+        #[cfg(not(feature = "bitcoin"))]
+        {
+            let _ = (state, name, xpub, birthday, lookahead, initial_scan);
+            return Err(RpcError::wallet(
+                "Bitcoin wallets cannot be onboarded: this build does not include the Bitcoin \
+                 engine"
+                    .to_string(),
+            ));
+        }
+        #[cfg(feature = "bitcoin")]
+        {
+            let fleet = state.btc_fleet.as_ref().ok_or_else(no_btc_fleet)?;
+            let manifest = crate::btc::fleet::BtcFleetManifest {
+                name: name.clone(),
+                xpub,
+                birthday,
+                lookahead,
+                initial_scan,
+            };
+            let onboarded = fleet
+                .onboard(&state.registry, manifest, true)
+                .await
+                .map_err(btc_onboard_error)?;
+            let mut warning = "the wallet is loaded; its balance and history are empty until the \
+                               fleet scans from its birthday"
+                .to_string();
+            if let Some(extra) = onboarded.warning {
+                warning.push_str("; ");
+                warning.push_str(&extra);
+            }
+            return Ok(json!({ "name": name, "warning": warning }));
+        }
+    }
+    let ufvk = ufvk.unwrap_or_default();
 
     #[cfg(not(feature = "zcash"))]
     {
@@ -250,10 +328,24 @@ pub(crate) fn unloadwallet(
              config entry and restart)"
         )));
     }
+    #[cfg(feature = "bitcoin")]
+    let btc_member = state
+        .btc_fleet
+        .as_ref()
+        .is_some_and(|fleet| fleet.handle(name).is_some());
     if !state.registry.remove(name) {
         return Err(RpcError::wallet_not_found(format!(
             "Requested wallet does not exist or is not loaded: {name}"
         )));
+    }
+    #[cfg(feature = "bitcoin")]
+    if btc_member {
+        return Ok(json!({
+            "name": name,
+            "warning": "the wallet is no longer served; the Bitcoin fleet still follows it, so \
+                        unloading frees no work, and a restart or loadwallet serves this wallet \
+                        again",
+        }));
     }
     Ok(json!({
         "name": name,
@@ -332,6 +424,26 @@ pub(crate) async fn loadwallet(state: &AppState, params: &[Value]) -> Result<Val
         .and_then(|v| v.as_str())
         .ok_or_else(|| RpcError::invalid_parameter("loadwallet requires a wallet name"))?
         .to_string();
+    // The Bitcoin fleet first: a name is a route, so at most one fleet holds a manifest for it.
+    #[cfg(feature = "bitcoin")]
+    if let Some(fleet) = &state.btc_fleet {
+        let (members, _skipped) =
+            crate::btc::fleet::load_manifests(fleet.manifest_dir(), fleet.network()).map_err(
+                |e| RpcError::wallet(format!("reading the Bitcoin fleet manifests: {e:#}")),
+            )?;
+        if let Some(manifest) = members.into_iter().find(|m| m.name == name) {
+            fleet
+                .onboard(&state.registry, manifest, false)
+                .await
+                .map_err(btc_onboard_error)?;
+            return Ok(json!({ "name": name, "warning": "" }));
+        }
+        #[cfg(not(feature = "zcash"))]
+        return Err(RpcError::wallet_not_found(format!(
+            "no wallet '{name}' in the Bitcoin fleet manifest directory ({}); see listwalletdir",
+            fleet.manifest_dir().display()
+        )));
+    }
     #[cfg(not(feature = "zcash"))]
     {
         let _ = (state, name);
@@ -384,13 +496,39 @@ fn onboard_error(e: crate::fleet::OnboardError) -> RpcError {
     }
 }
 
-/// The refusal a build without the Zcash engine gives the fleet-backed management RPCs. The
-/// fleet (view wallets onboarded from a UFVK) is Zcash's, so there is nothing to enable - unlike
-/// the `[fleet] enabled = false` refusal, which names the knob.
+/// Map a Bitcoin fleet onboarding refusal onto Bitcoin Core's error dialect.
+#[cfg(feature = "bitcoin")]
+fn btc_onboard_error(e: crate::btc::fleet::BtcOnboardError) -> RpcError {
+    use crate::btc::fleet::BtcOnboardError;
+    match e {
+        BtcOnboardError::NameTaken(_) | BtcOnboardError::Full(_) | BtcOnboardError::Failed(_) => {
+            RpcError::wallet(e.to_string())
+        }
+        BtcOnboardError::BadName(_) | BtcOnboardError::BadKey(_) => {
+            RpcError::invalid_parameter(e.to_string())
+        }
+    }
+}
+
+/// The refusal the Bitcoin forms of the management RPCs give while `[fleet.bitcoin]` is off.
+#[cfg(feature = "bitcoin")]
+fn no_btc_fleet() -> RpcError {
+    RpcError::wallet(
+        "no Bitcoin fleet on this node, so Bitcoin view wallets cannot be onboarded. Set \
+         [fleet.bitcoin] enabled = true (and its server) and restart. The fleet is \
+         experimental: its manifest format, keys and wallet-management RPCs may change in a \
+         patch release."
+            .to_string(),
+    )
+}
+
+/// The refusal a build without the Zcash engine gives the Zcash forms of the management RPCs
+/// (and the runtime load when no Bitcoin fleet runs).
 #[cfg(not(feature = "zcash"))]
 fn no_zcash_engine(what: &str) -> RpcError {
     RpcError::wallet(format!(
-        "{what}: runtime wallet management is the Zcash fleet's, and this build does not \
-         include the Zcash engine. Configure wallets as [wallets.<name>] entries instead."
+        "{what}: this build does not include the Zcash engine, and no Bitcoin fleet runs \
+         ([fleet.bitcoin] enabled). Configure wallets as [wallets.<name>] entries, or enable \
+         the Bitcoin fleet."
     ))
 }

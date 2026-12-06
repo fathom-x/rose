@@ -75,6 +75,7 @@ pub(crate) const BITCOIN_METHODS: &[&str] = &[
     "listsinceblock",
     "walletpassphrase",
     "walletlock",
+    "waitforsync",
 ];
 
 /// Route one request for a Bitcoin wallet. `None` = not a method this engine serves
@@ -114,8 +115,61 @@ pub(crate) async fn dispatch(
         "listsinceblock" => listsinceblock(handle, req).await,
         "walletpassphrase" => walletpassphrase(handle, req).await,
         "walletlock" => handle.lock().await.map(|()| Value::Null),
+        "waitforsync" => waitforsync(handle, req).await,
         _ => return None,
     })
+}
+
+/// How often a `waitforsync` wait re-reads the status even without a change.
+const WAIT_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// `waitforsync ( timeout )` on a Bitcoin wallet: block until the wallet is at the upstream's
+/// tip (`ready`), the timeout (milliseconds, `0`/omitted waits indefinitely) expires, or the
+/// actor stops. A timeout is not an error: the answer says `synced: false`.
+///
+/// The response has the Zcash wallet's shape. A Bitcoin wallet has no memo backlog, so
+/// `pending_enhancements` is 0 and `enhanced_through` is the synced height once synced (null
+/// before), and `imported` is always true: a Bitcoin fleet member exists in its actor from the
+/// moment it is served.
+async fn waitforsync(handle: &BtcWalletHandle, req: &RpcRequest) -> Result<Value, RpcError> {
+    let timeout = crate::rpc::params::wait_timeout(req, 0)?;
+    let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+    let mut status = handle.subscribe_status();
+    loop {
+        let st = status.borrow_and_update().clone();
+        let synced = st.conn_state == BtcConnState::Ready;
+        let answer = json!({
+            "hash": st.synced_hash,
+            "height": st.synced_height,
+            "chain_tip": st.chain_tip(),
+            "synced": synced,
+            "pending_enhancements": 0,
+            "enhanced_through": synced.then_some(st.synced_height),
+            "imported": true,
+        });
+        if synced {
+            return Ok(answer);
+        }
+        let nap = match deadline {
+            Some(d) => {
+                let now = tokio::time::Instant::now();
+                if d <= now {
+                    return Ok(answer);
+                }
+                (d - now).min(WAIT_RECHECK_INTERVAL)
+            }
+            None => WAIT_RECHECK_INTERVAL,
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(nap) => {}
+            changed = status.changed() => {
+                // The actor is gone: nothing will advance.
+                if changed.is_err() {
+                    return Ok(answer);
+                }
+            }
+        }
+    }
 }
 
 /// `getblockchaininfo` from the wallet's own chain view - the same authority
@@ -1571,6 +1625,8 @@ mod tests {
             operations: Arc::new(crate::operations::OperationRegistry::new()),
             #[cfg(feature = "zcash")]
             fleet: None,
+            #[cfg(feature = "bitcoin")]
+            btc_fleet: None,
             #[cfg(feature = "zcash")]
             spend_limits: crate::config::SpendLimits::new(&crate::config::SpendConfig::default()),
         };

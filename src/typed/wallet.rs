@@ -948,6 +948,30 @@ impl Client<'_> {
         ufvk: &str,
         birthday: u32,
     ) -> Result<WalletLoaded, ClientError> {
+        self.create_wallet_with(name, json!({ "ufvk": ufvk, "birthday": birthday }))
+            .await
+    }
+
+    /// `createwallet "name" ... {"xpub": ..., "birthday": ...}`: onboard a watch-only Bitcoin
+    /// wallet into the Bitcoin fleet (`[fleet.bitcoin]`) without restarting the daemon.
+    /// `xpub` is the BIP 84 account xpub, in the form `rose init --xpub` takes.
+    pub async fn create_bitcoin_wallet(
+        &self,
+        name: &str,
+        xpub: &str,
+        birthday: u32,
+    ) -> Result<WalletLoaded, ClientError> {
+        self.create_wallet_with(name, json!({ "xpub": xpub, "birthday": birthday }))
+            .await
+    }
+
+    /// `createwallet` with `options` as its options object (param 8), the rest of Core's
+    /// arguments as [`Self::create_wallet`] describes.
+    async fn create_wallet_with(
+        &self,
+        name: &str,
+        options: Value,
+    ) -> Result<WalletLoaded, ClientError> {
         let params = Self::positional(vec![
             Some(json!(name)),
             Some(json!(true)), // disable_private_keys: a fleet wallet holds no spending material
@@ -957,7 +981,7 @@ impl Client<'_> {
             None,              // descriptors
             None,              // load_on_startup
             None,              // external_signer
-            Some(json!({ "ufvk": ufvk, "birthday": birthday })),
+            Some(options),
         ]);
         self.call_typed("createwallet", params).await
     }

@@ -3820,8 +3820,8 @@ impl AppConfig {
                 if btc_fleet.server.is_none() {
                     anyhow::bail!(
                         "[fleet.bitcoin] enabled = true needs [fleet.bitcoin] server: the \
-                         fleet's one chain source, e.g. \"bitcoind\" or \
-                         \"bitcoind://host:port\""
+                         fleet's one chain source, e.g. \"bitcoind\", \
+                         \"bitcoind://host:port\" or \"kyoto://ip:port\""
                     );
                 }
                 if let Some((name, wallet_path, fleet_path)) =
@@ -4902,8 +4902,8 @@ mod tests {
     }
 
     /// `[fleet.bitcoin]`: off by default, `server` required when enabled and checked by the
-    /// wallet grammar, kyoto refused, a zero cap refused, the path overlap refused only while
-    /// enabled, and the table is the Bitcoin engine's alone.
+    /// wallet grammar (bitcoind or kyoto), a zero cap refused, the path overlap refused only
+    /// while enabled, and the table is the Bitcoin engine's alone.
     #[test]
     #[cfg(feature = "cli")]
     fn the_bitcoin_fleet_table_is_validated_in_resolve() {

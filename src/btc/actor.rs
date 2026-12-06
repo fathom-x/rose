@@ -5643,12 +5643,14 @@ fn replaced_by_own_send(wallet: &Wallet, tx: &Transaction) -> bool {
 /// transactions and breaks a tie by txid, so a replacement sighted in its original's
 /// second must not tie. See [`BtcActor::drop_superseded_sightings`].
 pub(crate) fn seen_after_conflicts(wallet: &Wallet, tx: &Transaction, seen: u64) -> u64 {
-    let txid = tx.compute_txid();
+    // Hashed only when the graph holds a spender of one of the inputs: nearly every
+    // transaction a mempool pass offers has none, and a fleet asks once per member.
+    let mut txid = None;
     let graph = wallet.tx_graph();
     tx.input
         .iter()
         .flat_map(|txin| graph.outspends(txin.previous_output))
-        .filter(|spender| **spender != txid)
+        .filter(|spender| **spender != *txid.get_or_insert_with(|| tx.compute_txid()))
         .filter_map(|spender| graph.get_tx_node(*spender).and_then(|node| node.last_seen))
         .fold(seen, |at, conflict| at.max(conflict + 1))
 }

@@ -28,6 +28,8 @@ const SPENDER: &str = "btc";
 const VIEW: &str = "view";
 const TWIN: &str = "twin";
 const LATE: &str = "late";
+const REBORN: &str = "reborn";
+const FUTURE: &str = "future";
 /// Members written as manifests before the first start.
 const MEMBERS: usize = 20;
 
@@ -495,4 +497,49 @@ async fn fleet_flow(backend: BtcBackend) {
     rose.wait_wallet_balance(&m7, 0.4).await;
     rose.wait_wallet_height(&m3, 108).await;
     assert_eq!(balance(&rose, &m3).await, 1.0);
+
+    // 10. A member born above the others' tip does not make them skip the blocks between:
+    //     a payment mined while the daemon was down is still found once a manifest whose
+    //     birthday sits past those blocks has joined.
+    let m4_next = rose
+        .call_wallet(&m4, "getnewaddress", json!([]))
+        .await
+        .expect("m04 getnewaddress")
+        .as_str()
+        .unwrap()
+        .to_string();
+    rose.stop();
+    node.call("sendtoaddress", json!([m4_next, 0.2]))
+        .await
+        .expect("pay m04 while the daemon is down");
+    node.mine(4).await;
+    write_manifest(&rose, REBORN, &keys[MEMBERS - 1].xpub, 112);
+    rose.start().await;
+    rose.wait_wallet_height(&m4, 112).await;
+    rose.wait_wallet_height(REBORN, 112).await;
+    assert_eq!(balance(&rose, &m4).await, 0.7, "m04 after the gap");
+
+    // 11. A member whose birthday is still in the future waits for it; the fleet keeps
+    //     following the chain meanwhile.
+    let future_key = throwaway_key(&dir.path().join("keys-future"), &node);
+    rose.call(
+        "createwallet",
+        json!([FUTURE, true, null, null, null, null, null, null,
+               {"xpub": future_key.xpub, "birthday": 115}]),
+    )
+    .await
+    .expect("createwallet with a future birthday");
+    let synced = rose
+        .call_wallet(&m3, "waitforsync", json!([60_000]))
+        .await
+        .expect("waitforsync beside a future member");
+    assert_eq!(synced["synced"], json!(true), "{synced}");
+    node.mine(3).await;
+    rose.wait_wallet_height(&m3, 115).await;
+    node.call("sendtoaddress", json!([future_key.first_address, 0.15]))
+        .await
+        .expect("pay the future member");
+    node.mine(1).await;
+    rose.wait_wallet_height(&m3, 116).await;
+    rose.wait_wallet_balance(FUTURE, 0.15).await;
 }

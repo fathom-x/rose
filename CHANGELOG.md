@@ -111,7 +111,8 @@ project adheres to [Semantic Versioning](https://semver.org).
   member; the database and each member's in-memory chain are thinned so neither grows with
   every block. `createwallet` takes an `"xpub"` (with `"birthday"`, optionally `"lookahead"`
   and `"initial_scan"`) in its options to add a member at runtime, and `loadwallet`,
-  `unloadwallet` and `listwalletdir` serve Bitcoin members beside the Zcash fleet's. Removing a
+  `unloadwallet` and `listwalletdir` serve Bitcoin members beside the Zcash fleet's (the
+  typed client's `create_bitcoin_wallet`). Removing a
   member is deleting its manifest and restarting. `[fleet.bitcoin] server` names the fleet's
   bitcoind, or the kyoto light client: one client built with every member's wallet, matching
   filters against all of their scripts, with 0-conf payments from the `[mempool]` feed. Over

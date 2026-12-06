@@ -80,6 +80,16 @@ pub const FLEET_FLUSH_EVERY_BLOCKS: u32 = 144;
 /// in-memory chain (one checkpoint per block while running).
 pub const FLEET_RELOAD_AFTER_BLOCKS: u32 = 4_320;
 
+/// The fewest blocks a kyoto batch covers when it is a segment of a walk rather than the
+/// tip: [`FLEET_RELOAD_AFTER_BLOCKS`] less a margin for the blocks a reorg makes the client
+/// scan twice.
+const FLEET_SEGMENT_MIN_BLOCKS: u32 = FLEET_RELOAD_AFTER_BLOCKS - 64;
+
+/// How long one pass applies blocks before the actor returns to its command queue. A block
+/// is applied to every member it concerns, so a pass counted in blocks alone
+/// ([`SYNC_BLOCKS_PER_PASS`]) would hold every member's reads for minutes on a full fleet.
+const FLEET_PASS_BUDGET: Duration = Duration::from_secs(2);
+
 /// `createwallet` warns when a new member's birthday sits more than this far below the fleet's
 /// tip: the one connection then walks back from it, and every member waits.
 pub const DEEP_BIRTHDAY_WARN_BLOCKS: u32 = 1_000;
@@ -508,6 +518,7 @@ pub fn spawn(
         feed: None,
         feed_held: HashSet::new(),
         pending_evictions: HashMap::new(),
+        segment_ended: false,
         tx,
         cmd_rx,
         shutdown,
@@ -680,6 +691,9 @@ enum FleetConn {
         conn: KyotoFleetConn,
         /// What the client matches filters against, per member (by index).
         watches: Vec<ScriptWatch>,
+        /// Where the client's count toward its next segment began: the tree's start, then
+        /// the end of each batch.
+        segment_from: u32,
     },
 }
 
@@ -718,6 +732,9 @@ struct FleetActor {
     feed_held: HashSet<Txid>,
     /// Transactions the feed reported gone, evicted at the next update unless it mined them.
     pending_evictions: HashMap<Txid, u64>,
+    /// A kyoto batch ended a segment of a walk below the tip: the next step reloads the
+    /// members and rebuilds the client, which holds a checkpoint per block walked for each.
+    segment_ended: bool,
     /// The actor's own command sender, for the handles of members it admits.
     tx: mpsc::Sender<FleetCommand>,
     cmd_rx: mpsc::Receiver<FleetCommand>,
@@ -1060,7 +1077,8 @@ impl FleetActor {
                 return false;
             }
         };
-        let (last_cp, start_height) = self.emitter_start();
+        let node_tip = u32::try_from(rpc.tip_at_connect).unwrap_or(u32::MAX);
+        let (last_cp, start_height) = Self::emitter_start(&self.members, self.network, node_tip);
         // The members' unconfirmed transactions, so the emitter reports their evictions.
         let mut seen = BTreeSet::new();
         let expected: Vec<Arc<Transaction>> = self
@@ -1084,11 +1102,10 @@ impl FleetActor {
             "connected to the upstream"
         );
         let emitter = BitcoindEmitter::new(rpc.client(), last_cp, start_height, expected);
-        let tip = u32::try_from(rpc.tip_at_connect).unwrap_or(u32::MAX);
         self.catch_up = Some(ScanProgress {
             from,
             height: from,
-            tip: Some(tip.max(from)),
+            tip: Some(node_tip.max(from)),
             started: unix_now(),
         });
         self.conn = Some(FleetConn::Bitcoind {
@@ -1171,35 +1188,47 @@ impl FleetActor {
             tip: None,
             started: unix_now(),
         });
-        self.conn = Some(FleetConn::Kyoto { conn, watches });
+        self.conn = Some(FleetConn::Kyoto {
+            conn,
+            watches,
+            segment_from: from,
+        });
         self.at_tip = false;
         self.reconnect_warned = false;
         self.publish(BtcConnState::Syncing);
         true
     }
 
-    /// Where the emitter starts: the chain of the synced member with the lowest tip (cut below
-    /// the lowest fresh member's birthday, so that member's first block is emitted), and the
-    /// lowest fresh member's birthday as the start height. With no synced member, genesis and
-    /// the lowest birthday.
-    fn emitter_start(&self) -> (bdk_wallet::chain::CheckPoint, u32) {
-        let lowest_fresh = self
-            .members
+    /// Where the emitter starts: the checkpoint chain it looks for its agreement point on, and
+    /// the height it jumps to from there (0: no jump, the block after the agreement point).
+    ///
+    /// The chain is the synced member's with the lowest tip, so no synced member is left with a
+    /// gap. A fresh member needs its birthday block emitted. When that birthday is at or below
+    /// the chain's tip, the chain is cut below it and the emitter jumps to it, which re-emits
+    /// blocks the synced members already hold ([`route_block`] skips those). When it is above
+    /// the tip, the blocks between are the synced members' to scan, so there is no jump: the
+    /// fresh member skips the blocks below its birthday as they pass. With no synced member the
+    /// emitter starts at the lowest birthday, or at the node's tip while that birthday is still
+    /// in the future (a height the node does not have is an RPC error, which would take every
+    /// member down with it).
+    fn emitter_start(
+        members: &[Member],
+        network: BitcoinNetwork,
+        node_tip: u32,
+    ) -> (bdk_wallet::chain::CheckPoint, u32) {
+        let lowest_fresh = members
             .iter()
             .filter(|m| m.fresh())
             .map(|m| m.birthday)
             .min();
-        let base = self
-            .members
+        let synced = members
             .iter()
             .filter(|m| !m.fresh())
-            .min_by_key(|m| m.tip())
-            .or_else(|| self.members.first());
-        let Some(base) = base else {
+            .min_by_key(|m| m.tip());
+        let Some(base) = synced.or_else(|| members.first()) else {
             // No members: nothing to scan; start at the network's genesis.
             let genesis =
-                bdk_wallet::bitcoin::constants::genesis_block(keys::network(self.network))
-                    .block_hash();
+                bdk_wallet::bitcoin::constants::genesis_block(keys::network(network)).block_hash();
             return (
                 bdk_wallet::chain::CheckPoint::new(bdk_wallet::chain::BlockId {
                     height: 0,
@@ -1209,15 +1238,19 @@ impl FleetActor {
             );
         };
         let mut cp = base.wallet.latest_checkpoint();
-        if let Some(birthday) = lowest_fresh {
-            while cp.height() >= birthday && cp.height() > 0 {
-                match cp.prev() {
-                    Some(prev) => cp = prev,
-                    None => break,
-                }
+        let Some(birthday) = lowest_fresh else {
+            return (cp, 0);
+        };
+        if synced.is_some() && birthday > cp.height() {
+            return (cp, 0);
+        }
+        while cp.height() >= birthday && cp.height() > 0 {
+            match cp.prev() {
+                Some(prev) => cp = prev,
+                None => break,
             }
         }
-        (cp, lowest_fresh.unwrap_or(0))
+        (cp, birthday.min(node_tip))
     }
 
     fn drop_conn(&mut self, backoff: bool) {
@@ -1263,7 +1296,7 @@ impl FleetActor {
                     self.at_tip = true;
                 }
                 self.flush(false);
-                if self.reload_due() {
+                if self.reload_due() || std::mem::take(&mut self.segment_ended) {
                     self.reload();
                     return true;
                 }
@@ -1304,24 +1337,14 @@ impl FleetActor {
                     let event = event.map_err(|e| anyhow::anyhow!("mempool: {e}"))?;
                     let update: Vec<(Arc<Transaction>, u64)> = event.update;
                     let evicted: Vec<(Txid, u64)> = event.evicted;
-                    for member in &mut self.members {
-                        let sightings: Vec<(Arc<Transaction>, u64)> = update
-                            .iter()
-                            .map(|(tx, seen)| {
-                                (tx.clone(), seen_after_conflicts(&member.wallet, tx, *seen))
-                            })
-                            .collect();
-                        member.wallet.apply_unconfirmed_txs(sightings);
-                        let ours: Vec<(Txid, u64)> = evicted
-                            .iter()
-                            .filter(|(txid, _)| member.wallet.tx_graph().get_tx(*txid).is_some())
-                            .copied()
-                            .collect();
-                        if !ours.is_empty() {
-                            member.wallet.apply_evicted_txs(ours);
+                    let members = &mut self.members;
+                    // The node's whole mempool against every member on a first pass: CPU
+                    // work the runtime is told about.
+                    tokio::task::block_in_place(|| {
+                        for member in members.iter_mut() {
+                            offer_mempool(member, &update, &evicted);
                         }
-                        member.reads.changed();
-                    }
+                    });
                     Ok(PassResult::AtTip)
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => Ok(PassResult::Idle),
@@ -1336,8 +1359,9 @@ impl FleetActor {
         let members = &mut self.members;
         let catch_up = &mut self.catch_up;
         let pulled = tokio::task::block_in_place(|| -> anyhow::Result<bool> {
+            let started = Instant::now();
             let mut applied = 0usize;
-            while applied < SYNC_BLOCKS_PER_PASS {
+            while applied < SYNC_BLOCKS_PER_PASS && started.elapsed() < FLEET_PASS_BUDGET {
                 match emitter.next_block() {
                     Ok(Some(event)) => {
                         route_block(members, &event)?;
@@ -1383,7 +1407,12 @@ impl FleetActor {
     /// One poll of the light client: apply a delivered batch, one update per member, then
     /// check each member's watched scripts against what the update revealed.
     fn kyoto_pass(&mut self) -> anyhow::Result<PassResult> {
-        let Some(FleetConn::Kyoto { conn, watches }) = self.conn.as_mut() else {
+        let Some(FleetConn::Kyoto {
+            conn,
+            watches,
+            segment_from,
+        }) = self.conn.as_mut()
+        else {
             return Ok(PassResult::Idle);
         };
         let updates = match conn.try_next_updates() {
@@ -1404,67 +1433,28 @@ impl FleetActor {
         self.header_sync_failures = 0;
         self.backoff.reset();
         let chain_height = conn.progress().map(|p| p.chain_height);
-        let mut rescans = Vec::new();
-        let mut completed = Vec::new();
-        let mut tip = 0;
-        for (id, update) in updates {
-            let id = id.to_string();
-            let Some(index) = self.members.iter().position(|m| m.id == id) else {
-                continue;
-            };
-            let member = &mut self.members[index];
-            let last_active = update.last_active_indices.clone();
-            member
-                .wallet
-                .apply_update(update)
-                .map_err(|e| anyhow::anyhow!("apply kyoto update to '{}': {e}", member.name))?;
-            member.reads.changed();
-            tip = tip.max(member.tip());
-            let Some(watch) = watches.get_mut(index) else {
-                continue;
-            };
-            watch.extend(&last_active, member.wallet.spk_index().lookahead());
-            match watch.rescan_from(&member.wallet) {
-                Some(checkpoint) => rescans.push((index, checkpoint)),
-                None if member.rescan_from.is_some() => completed.push(index),
-                None => {}
-            }
+        let walk = KyotoWalk {
+            chain_height,
+            segment_from: *segment_from,
+            segment_blocks: FLEET_SEGMENT_MIN_BLOCKS,
+        };
+        let batch = apply_kyoto_batch(&mut self.members, watches, &self.store, updates, walk)?;
+        if let Some(block) = batch.scanned {
+            *segment_from = block.height;
         }
-        if let Some(scan) = self.catch_up.as_mut() {
-            scan.height = scan.height.max(tip);
-            scan.tip = Some(scan.tip.unwrap_or(tip).max(tip));
+        let at_tip = batch.at_tip;
+        if let (Some(scan), Some(block)) = (self.catch_up.as_mut(), batch.scanned) {
+            scan.height = scan.height.max(block.height);
+            let target = chain_height.unwrap_or(block.height).max(block.height);
+            scan.tip = Some(scan.tip.unwrap_or(target).max(target));
         }
-        for index in completed {
-            let member = &mut self.members[index];
-            member.rescan_from = None;
-            if let Err(e) = self.store.clear_rescan(&member.id) {
-                warn!(wallet = %member.name, "failed to clear the completed rescan: {e:#}");
-            }
-            info!(wallet = %member.name, "rescan complete");
-        }
-        let at_tip = chain_height.is_none_or(|height| tip >= height);
+        // A segment's end: the members reload and the client is rebuilt before the walk
+        // goes on (see `sync_step`).
+        self.segment_ended = !at_tip;
         if at_tip {
             self.settle_evictions();
         }
-        if !rescans.is_empty() {
-            for (index, checkpoint) in rescans {
-                let member = &mut self.members[index];
-                // Persist first, restart second: a restart mid-loop must resume the rescan.
-                if let Err(e) = self.store.save_rescan(
-                    &member.id,
-                    checkpoint.height,
-                    &checkpoint.hash.to_string(),
-                ) {
-                    warn!(wallet = %member.name, "failed to record the pending rescan: {e:#}");
-                }
-                info!(
-                    wallet = %member.name,
-                    from = checkpoint.height,
-                    "the scan revealed addresses past the scripts the light client watched; \
-                     rebuilding it to rescan this wallet from an older checkpoint"
-                );
-                member.rescan_from = Some(checkpoint);
-            }
+        if batch.rescan {
             // A deliberate restart, not an outage: no backoff.
             self.conn = None;
             self.catch_up = None;
@@ -1730,6 +1720,148 @@ impl FleetActor {
             "reloaded the Bitcoin fleet's members to thin their chains"
         );
         self.drop_conn(false);
+    }
+}
+
+/// Offer one mempool pass to a member: every sighting (BDK keeps what is relevant to the
+/// member or conflicts with something it holds), each stamped after anything it conflicts
+/// with, and the evictions of transactions the member holds.
+fn offer_mempool(member: &mut Member, update: &[(Arc<Transaction>, u64)], evicted: &[(Txid, u64)]) {
+    let sightings: Vec<(Arc<Transaction>, u64)> = update
+        .iter()
+        .map(|(tx, seen)| (tx.clone(), seen_after_conflicts(&member.wallet, tx, *seen)))
+        .collect();
+    member.wallet.apply_unconfirmed_txs(sightings);
+    let ours: Vec<(Txid, u64)> = evicted
+        .iter()
+        .filter(|(txid, _)| member.wallet.tx_graph().get_tx(*txid).is_some())
+        .copied()
+        .collect();
+    if !ours.is_empty() {
+        member.wallet.apply_evicted_txs(ours);
+    }
+    member.reads.changed();
+}
+
+/// What applying one kyoto batch came to.
+struct KyotoBatch {
+    /// The block the batch ends at.
+    scanned: Option<bdk_wallet::chain::BlockId>,
+    /// Whether that block is the tip (see [`KyotoWalk::reaches_tip`]).
+    at_tip: bool,
+    /// Whether a member is owed a rescan the client must be rebuilt for.
+    rescan: bool,
+}
+
+/// Apply one batch of the light client's updates, one per member, and settle each member's
+/// rescan: a member whose update revealed addresses past the scripts the client watched is
+/// owed one from the connection's start; a pending one is complete once its client reached
+/// the tip, and until then resumes from where each segment of the walk ended. Rescans are
+/// persisted before the caller rebuilds the client, so a restart resumes them.
+fn apply_kyoto_batch(
+    members: &mut [Member],
+    watches: &mut [ScriptWatch],
+    store: &FleetStore,
+    updates: Vec<(bdk_wallet::chain::DescriptorId, Update)>,
+    walk: KyotoWalk,
+) -> anyhow::Result<KyotoBatch> {
+    // Where this batch ends: the tip, or the end of a segment of a walk still below it.
+    // Read off the batch, never off a member's tip: a member that was already at the tip
+    // stays there while the client walks up from another member's start.
+    let scanned = updates
+        .iter()
+        .filter_map(|(_, update)| update.chain.as_ref().map(|cp| cp.block_id()))
+        .max_by_key(|block| block.height);
+    let at_tip = walk.reaches_tip(scanned.map(|block| block.height));
+    let mut rescan = false;
+    for (id, update) in updates {
+        let id = id.to_string();
+        let Some(index) = members.iter().position(|m| m.id == id) else {
+            continue;
+        };
+        let member = &mut members[index];
+        let last_active = update.last_active_indices.clone();
+        member
+            .wallet
+            .apply_update(update)
+            .map_err(|e| anyhow::anyhow!("apply kyoto update to '{}': {e}", member.name))?;
+        member.reads.changed();
+        let Some(watch) = watches.get_mut(index) else {
+            continue;
+        };
+        watch.extend(&last_active, member.wallet.spk_index().lookahead());
+        match (watch.rescan_from(&member.wallet), member.rescan_from) {
+            (Some(checkpoint), _) => {
+                // Persist first, restart second: a restart mid-loop must resume the rescan.
+                if let Err(e) =
+                    store.save_rescan(&member.id, checkpoint.height, &checkpoint.hash.to_string())
+                {
+                    warn!(wallet = %member.name, "failed to record the pending rescan: {e:#}");
+                }
+                info!(
+                    wallet = %member.name,
+                    from = checkpoint.height,
+                    "the scan revealed addresses past the scripts the light client watched; \
+                     rebuilding it to rescan this wallet from an older checkpoint"
+                );
+                member.rescan_from = Some(checkpoint);
+                rescan = true;
+            }
+            // The rescan is done only once its client reached the tip.
+            (None, Some(_)) if at_tip => {
+                member.rescan_from = None;
+                if let Err(e) = store.clear_rescan(&member.id) {
+                    warn!(wallet = %member.name, "failed to clear the completed rescan: {e:#}");
+                }
+                info!(wallet = %member.name, "rescan complete");
+            }
+            // A segment of it is done: the next client resumes where this one stopped.
+            (None, Some(pending)) => {
+                let Some(block) = scanned.filter(|block| block.height > pending.height) else {
+                    continue;
+                };
+                if let Err(e) = store.save_rescan(&member.id, block.height, &block.hash.to_string())
+                {
+                    warn!(wallet = %member.name, "failed to record the rescan's progress: {e:#}");
+                }
+                member.rescan_from = Some(bdk_kyoto::HashCheckpoint::new(block.height, block.hash));
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(KyotoBatch {
+        scanned,
+        at_tip,
+        rescan,
+    })
+}
+
+/// Where the light client's walk stood when it delivered a batch: what tells a segment of a
+/// walk still below the tip from the sync to the tip.
+#[derive(Clone, Copy, Debug)]
+struct KyotoWalk {
+    /// The node's header chain height, when the client has reported it.
+    chain_height: Option<u32>,
+    /// Where the client's count toward a segment began (see [`FleetConn::Kyoto`]).
+    segment_from: u32,
+    /// The fewest blocks a segment covers ([`FLEET_SEGMENT_MIN_BLOCKS`]).
+    segment_blocks: u32,
+}
+
+impl KyotoWalk {
+    /// Whether a batch that ends at height `scanned` is the client's sync to the tip.
+    ///
+    /// The client delivers at the tip, and below it once per [`FLEET_RELOAD_AFTER_BLOCKS`]
+    /// blocks scanned. A batch is a segment only when it both covers a segment's worth of
+    /// blocks and ends below the node's chain; either test alone misreads a batch. The
+    /// chain height can be a block ahead of a batch that was the tip when it was built, and
+    /// a member's own tip says nothing: one already at the tip stays there while the
+    /// client walks up from another member's start.
+    fn reaches_tip(&self, scanned: Option<u32>) -> bool {
+        let (Some(scanned), Some(chain_height)) = (scanned, self.chain_height) else {
+            return true;
+        };
+        scanned >= chain_height || scanned.saturating_sub(self.segment_from) < self.segment_blocks
     }
 }
 
@@ -2060,6 +2192,124 @@ mod tests {
         }
         route_block(&mut members, &event).unwrap();
         assert!(members.iter().all(|m| m.wallet.staged().is_none()));
+    }
+
+    /// The emitter never jumps over blocks a synced member still has to scan, and never
+    /// asks the node for a height it does not have.
+    #[test]
+    fn the_emitter_starts_where_no_member_is_left_a_gap() {
+        let mut store = FleetStore::in_memory();
+        let mut members = vec![open(&mut store, "a", 1, 1)];
+        let genesis = members[0].wallet.local_chain().genesis_hash();
+        let mut chain = Chain::new(genesis);
+        for _ in 0..5 {
+            route_block(&mut members, &chain.next(vec![])).unwrap();
+        }
+        // Every member synced: on from the lowest tip.
+        let (cp, start) = FleetActor::emitter_start(&members, NET, 9);
+        assert_eq!((cp.height(), start), (5, 0));
+        // A fresh member born inside the scanned range: cut below its birthday and jump.
+        members.push(open(&mut store, "inside", 2, 3));
+        let (cp, start) = FleetActor::emitter_start(&members, NET, 9);
+        assert_eq!((cp.height(), start), (2, 3));
+        // A fresh member born above the synced tip: no jump, or blocks 6..=7 would never
+        // reach the synced member.
+        members[1] = open(&mut store, "above", 3, 8);
+        let (cp, start) = FleetActor::emitter_start(&members, NET, 9);
+        assert_eq!((cp.height(), start), (5, 0));
+        // Only fresh members: their lowest birthday, held to the node's tip while that
+        // birthday is in the future.
+        let fresh = vec![open(&mut store, "f1", 4, 8), open(&mut store, "f2", 5, 12)];
+        let (cp, start) = FleetActor::emitter_start(&fresh, NET, 20);
+        assert_eq!((cp.height(), start), (0, 8));
+        let (cp, start) = FleetActor::emitter_start(&fresh, NET, 4);
+        assert_eq!((cp.height(), start), (0, 4));
+    }
+
+    fn descriptor_id(member: &Member) -> bdk_wallet::chain::DescriptorId {
+        member
+            .wallet
+            .public_descriptor(KeychainKind::External)
+            .descriptor_id()
+    }
+
+    fn chain_update(cp: CheckPoint) -> Update {
+        Update {
+            chain: Some(cp),
+            ..Default::default()
+        }
+    }
+
+    /// A batch that ends below the node's chain is a segment of a walk, whatever the tips
+    /// of members that were already synced: nobody is at the tip, and a pending rescan
+    /// moves up to the segment's end instead of being called complete.
+    #[test]
+    fn a_kyoto_segment_below_the_tip_is_not_the_tip() {
+        let mut store = FleetStore::in_memory();
+        let mut members = vec![open(&mut store, "synced", 1, 1)];
+        let genesis = members[0].wallet.local_chain().genesis_hash();
+        let mut chain = Chain::new(genesis);
+        for _ in 0..10 {
+            route_block(&mut members, &chain.next(vec![])).unwrap();
+        }
+        members.push(open(&mut store, "fresh", 2, 1));
+        let at = |height: u32| chain.tip.get(height).unwrap();
+        let start = |cp: &CheckPoint| bdk_kyoto::HashCheckpoint::new(cp.height(), cp.hash());
+        // The synced member is owed a rescan from height 2.
+        let pending = start(&at(2));
+        members[0].rescan_from = Some(pending);
+        store
+            .save_rescan(&members[0].id, pending.height, &pending.hash.to_string())
+            .unwrap();
+        let mut watches: Vec<ScriptWatch> = members
+            .iter()
+            .map(|m| ScriptWatch::new(&m.wallet, start(&at(0))))
+            .collect();
+        let batch = |members: &[Member], height: u32| -> Vec<_> {
+            members
+                .iter()
+                .map(|m| (descriptor_id(m), chain_update(at(height))))
+                .collect()
+        };
+
+        // A segment ending at height 4 of a chain 10 high.
+        let updates = batch(&members, 4);
+        let walk = |segment_from: u32| KyotoWalk {
+            chain_height: Some(10),
+            segment_from,
+            segment_blocks: 4,
+        };
+        let outcome =
+            apply_kyoto_batch(&mut members, &mut watches, &store, updates, walk(0)).unwrap();
+        assert!(!outcome.at_tip);
+        assert!(!outcome.rescan);
+        assert_eq!(outcome.scanned.map(|block| block.height), Some(4));
+        assert_eq!((members[0].tip(), members[1].tip()), (10, 4));
+        assert_eq!(members[0].rescan_from.map(|cp| cp.height), Some(4));
+        assert_eq!(
+            store.rescan(&members[0].id).unwrap(),
+            Some((4, at(4).hash().to_string()))
+        );
+
+        // The batch that reaches the chain's height is the tip, and completes the rescan.
+        let updates = batch(&members, 10);
+        let outcome =
+            apply_kyoto_batch(&mut members, &mut watches, &store, updates, walk(4)).unwrap();
+        assert!(outcome.at_tip);
+        assert_eq!((members[0].tip(), members[1].tip()), (10, 10));
+        assert_eq!(members[0].rescan_from, None);
+        assert_eq!(store.rescan(&members[0].id).unwrap(), None);
+
+        // A batch short of a segment's length is the tip even when the chain height has
+        // already moved on: the client delivered it at what was the tip.
+        assert!(walk(7).reaches_tip(Some(9)));
+        assert!(!walk(5).reaches_tip(Some(9)));
+        // With no chain height reported there is no walk to be a segment of.
+        let unknown = KyotoWalk {
+            chain_height: None,
+            ..walk(0)
+        };
+        assert!(unknown.reaches_tip(Some(4)));
     }
 
     /// The thinning differential: a member followed for many blocks, written through the

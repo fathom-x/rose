@@ -745,10 +745,15 @@ watch-only wallet does; `sendrawtransaction` relays through the fleet's node wit
 recording anything.
 
 - **One emitter for every member.** It starts from the chain of the synced member with the
-  lowest tip (cut below the lowest new member's birthday), and each block goes to every member
-  whose tip is below it, or that holds a different hash at that height inside its dense
-  window (a reorg). A block that does not connect to a member's chain is applied through the
-  emitter's whole checkpoint chain first.
+  lowest tip, and each block goes to every member whose tip is below it, or that holds a
+  different hash at that height inside its dense window (a reorg). A new member born at or
+  below that tip has the chain cut below its birthday, so its blocks are emitted again (the
+  synced members skip them); one born above it waits for its birthday as the blocks pass,
+  so no synced member is left a gap, and a birthday the node has not reached yet never
+  stops the others. A pass applies blocks for two seconds at most before the actor returns
+  to its commands: every block goes to every member, so a pass counted in blocks alone
+  would hold a full fleet's reads for minutes. A block that does not connect to a member's
+  chain is applied through the emitter's whole checkpoint chain first.
 - **One mempool pass per tip**, offered to every member; BDK keeps what is relevant to each.
   Evictions go to the members that hold the transaction.
 - **Thinning.** A chain-only change is written once a member's tip crosses a multiple of 144
@@ -762,8 +767,10 @@ recording anything.
   recovery floor below its birthday (no birthday anchor is resolved), and the header tree
   starts at the lowest of them. Each member keeps its own `ScriptWatch`; one that reveals past
   it is owed a rescan, persisted in the store (`fleet_rescans`) until a rebuilt client
-  completes it. A walk below the tip delivers every 4,320 blocks and the members reload, so
-  the in-memory chains stay bounded during a long walk too. One `[mempool]` feed is matched
+  completes it. A walk below the tip delivers every 4,320 blocks; such a batch is a segment,
+  not the tip (members stay `syncing`, and a pending rescan moves up to the segment's end),
+  and after each one the members reload and the client is rebuilt, so the in-memory chains
+  stay bounded during a long walk too. One `[mempool]` feed is matched
   against every member; a removal is settled at the next update, as on a configured wallet.
   Fees come from the peer tier alone, and `sendrawtransaction` on a member is refused.
 - **Not yet:** a catch-up connection that keeps a deep-birthday arrival from holding every

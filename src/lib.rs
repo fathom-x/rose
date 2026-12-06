@@ -229,6 +229,7 @@ pub mod health;
 pub mod init;
 pub mod licenses;
 pub mod lock;
+pub mod manifest;
 pub mod migrate;
 pub mod network;
 pub mod node;

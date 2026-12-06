@@ -46,7 +46,6 @@
 //! behaves exactly as before.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context as _};
@@ -55,8 +54,11 @@ use tracing::warn;
 use zcash_protocol::consensus::BlockHeight;
 
 use crate::config::FleetConfig;
+use crate::manifest::{check_wallet_name, manifest_path_in};
 use crate::wallet::shard::{self, ShardMember, ShardState};
 use crate::wallet::CoinWallet;
+
+pub use crate::manifest::SkippedManifest;
 
 /// A manifest file's contents. `deny_unknown_fields` for the same reason the main config uses it:
 /// a mistyped key is a wallet that would silently not be what the operator meant.
@@ -69,19 +71,6 @@ struct ManifestFile {
     /// full-chain rescan or a tip-only scan that misses the wallet's funds, and both are worse
     /// than saying so.
     birthday: u32,
-}
-
-/// A manifest that could not be served, and why.
-///
-/// Kept rather than discarded because the operator needs to see it: the file exists, so somebody
-/// meant that wallet to be watched, and a silently ignored one looks identical to a wallet that
-/// is merely still catching up.
-#[derive(Debug, Clone)]
-pub struct SkippedManifest {
-    /// The file that could not be read.
-    pub path: PathBuf,
-    /// Why, rendered for a log line and for `listwalletdir`.
-    pub reason: String,
 }
 
 /// Read every wallet manifest in `dir`, in name order, plus the ones that could not be read.
@@ -102,32 +91,10 @@ pub struct SkippedManifest {
 /// nothing) and a duplicate name (two files disagree about who owns a route, and picking one
 /// silently would serve the wrong wallet's history at that name).
 pub fn load_manifests(dir: &Path) -> anyhow::Result<(Vec<ShardMember>, Vec<SkippedManifest>)> {
-    if !dir.exists() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let entries = std::fs::read_dir(dir)
-        .with_context(|| format!("reading the fleet manifest directory {}", dir.display()))?;
-    let mut members = Vec::new();
-    let mut skipped = Vec::new();
-    for entry in entries {
-        let path = entry
-            .with_context(|| format!("listing {}", dir.display()))?
-            .path();
-        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-            continue;
-        }
-        match read_manifest(&path) {
-            Ok(member) => members.push(member),
-            Err(e) => skipped.push(SkippedManifest {
-                path,
-                reason: format!("{e:#}"),
-            }),
-        }
-    }
+    let (mut members, skipped) = crate::manifest::read_manifest_dir(dir, read_manifest)?;
     // Name order, so placement (and therefore the shard layout) is reproducible rather than
     // dependent on directory iteration order.
     members.sort_by(|a, b| a.name.cmp(&b.name));
-    skipped.sort_by(|a, b| a.path.cmp(&b.path));
     if let Some(dup) = first_duplicate(&members) {
         return Err(anyhow!(
             "two fleet manifests both name the wallet '{dup}' in {}",
@@ -152,74 +119,16 @@ pub fn load_manifests(dir: &Path) -> anyhow::Result<(Vec<ShardMember>, Vec<Skipp
 /// Experimental, like the rest of [`the fleet`](crate::fleet): the manifest format may change in
 /// a patch release.
 pub fn write_manifest(manifest_dir: &Path, member: &ShardMember) -> anyhow::Result<()> {
-    std::fs::create_dir_all(manifest_dir).with_context(|| {
-        format!(
-            "creating the fleet manifest directory {}",
-            manifest_dir.display()
-        )
-    })?;
-    let path = manifest_path_in(manifest_dir, &member.name);
-    if path.exists() {
-        return Err(anyhow!(
-            "a manifest for '{}' already exists at {}",
-            member.name,
-            path.display()
-        ));
-    }
     let body = format!(
         "# Written by rose createwallet.\nufvk = \"{}\"\nbirthday = {}\n",
         member.ufvk,
         u32::from(member.birthday)
     );
-    // Write to a sibling temporary and rename over the target, so the manifest is only ever
-    // observed whole. A bare `write` truncates first, and a crash in that window leaves a
-    // zero-or-partial-length `.toml` holding a wallet's only copy of its viewing key - the
-    // file is the key material, not a cache, so there is nothing to rebuild it from. The
-    // temporary carries a `.tmp` suffix rather than `.toml` so `load_manifests` skips it if
-    // one is ever left behind, and the rename is atomic within the directory because both
-    // paths sit in `manifest_dir`.
-    let tmp = path.with_extension("toml.tmp");
-    let mut f = std::fs::File::create(&tmp)
-        .with_context(|| format!("creating the temporary manifest {}", tmp.display()))?;
-    f.write_all(body.as_bytes())
-        .with_context(|| format!("writing the temporary manifest {}", tmp.display()))?;
-    // Durability before visibility: the rename can otherwise land while the contents are
-    // still only in the page cache, which on a crash yields the empty file this is avoiding.
-    f.sync_all()
-        .with_context(|| format!("flushing the temporary manifest {}", tmp.display()))?;
-    drop(f);
-    std::fs::rename(&tmp, &path).with_context(|| {
-        format!(
-            "renaming {} into place as {}",
-            tmp.display(),
-            path.display()
-        )
-    })?;
-    // Best-effort: the manifest is durable and in place at this point, so a directory that
-    // cannot be fsynced (or a filesystem that does not support it) must not fail the
-    // onboarding. It only affects whether the *rename* survives a power loss.
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
-/// A manifest's path: the wallet name is the file stem, which is what makes the name routable
-/// and unique within the directory.
-fn manifest_path_in(manifest_dir: &Path, name: &str) -> PathBuf {
-    manifest_dir.join(format!("{name}.toml"))
+    crate::manifest::write_manifest_atomic(manifest_dir, &member.name, &body)
 }
 
 /// Read one manifest file into a member.
-fn read_manifest(path: &Path) -> anyhow::Result<ShardMember> {
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| anyhow!("fleet manifest {} has no usable file name", path.display()))?
-        .to_string();
-    check_wallet_name(&name, path)?;
+fn read_manifest(path: &Path, name: String) -> anyhow::Result<ShardMember> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading fleet manifest {}", path.display()))?;
     let file: ManifestFile = toml::from_str(&text)
@@ -229,32 +138,6 @@ fn read_manifest(path: &Path) -> anyhow::Result<ShardMember> {
         ufvk: file.ufvk,
         birthday: BlockHeight::from_u32(file.birthday),
     })
-}
-
-/// Reject a manifest file name that cannot serve as a wallet name.
-///
-/// The name reaches the RPC surface as `/wallet/<name>`, so it is bounded to the characters that
-/// survive a URL path segment unambiguously. This is a startup-time refusal rather than a
-/// sanitization: a name that had to be rewritten to be routable would not be the name the
-/// operator is reconciling against.
-fn check_wallet_name(name: &str, path: &Path) -> anyhow::Result<()> {
-    if name.is_empty() {
-        return Err(anyhow!(
-            "fleet manifest {} has an empty name",
-            path.display()
-        ));
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    {
-        return Err(anyhow!(
-            "fleet manifest {} names the wallet '{name}', which is not addressable as \
-             /wallet/<name>: use ASCII letters, digits, '-', '_' or '.'",
-            path.display()
-        ));
-    }
-    Ok(())
 }
 
 /// The first name that appears twice in a name-sorted member list.

@@ -40,7 +40,7 @@ on:
         required: false
         default: ""
       zakura-image:
-        description: "zakuracore/zakura image tag to test against (e.g. 1.9.0, latest)"
+        description: "zakuracore/zakura image tag to test against (e.g. 1.10.0, latest)"
         required: false
         default: ""
       stress:
@@ -95,8 +95,9 @@ on:
 # drives the node purely over JSON-RPC, so nothing else needs to move in lockstep).
 #
 # Both pins follow NU7 on mainnet (zebra 7.0.0 and zakura 1.7.0 are the releases that scheduled
-# it) and are each project's current release: zebra 7.2.0 and zakura 1.9.0, which carry the
-# security fixes since. Both releases halt on mainnet at a fixed end-of-support height, so the
+# it). Zakura 1.10.0 is also the first release that schedules NU8 on mainnet (3,685,000); no zebra
+# release does yet (8.0.0-rc.1 schedules it on testnet only, which the `nu8` legs below use), so
+# zebra stays on 7.2.0, its last release that does not halt on mainnet before 17 December. Both releases halt on mainnet at a fixed end-of-support height, so the
 # pins move with every release; a regtest node never halts. The harness drives either over
 # JSON-RPC alone. Zakura's default build (from 1.8.8) leaves out Sprout verification (the
 # `sprout` cargo feature), which a regtest chain never needs: it has no JoinSplits. The regtest chain activates NU7 too (REGTEST_NU7_HEIGHT below), so every PR runs against
@@ -109,7 +110,7 @@ on:
 # match requires the underscore right after `ZEBRA`/`ZAKURA`.
 env:
   ZEBRAD_IMAGE_PINNED: "7.2.0"
-  ZAKURAD_IMAGE_PINNED: "1.9.0"
+  ZAKURAD_IMAGE_PINNED: "1.10.0"
   # The regtest NU7 activation height: above NU6.3's 8 and a multiple of 3, as ZIP 259 requires
   # of every NU7 activation height. Passed to each step that starts a regtest stack as
   # ROSE_REGTEST_NU7_HEIGHT, and part of the chain-snapshot cache key. Named without the `ROSE_`
@@ -226,15 +227,18 @@ jobs:
             # little; drop it back if the per-binary timing table shows binaries starved rather
             # than slots idle.
             jobs: 8
-          # NU8: pre-NU8 funds (shielded and transparent) spent after activation. Its own leg
-          # because it needs a node that knows NU8, which the pinned baselines (zebrad 7.0.0,
-          # zakura 1.8.8) do not: `node_tag` pins this leg's image whatever the trigger. The test
-          # sets its own `ROSE_REGTEST_NU8_HEIGHT`; the rest of the tier keeps NU8 off.
+          # NU8: pre-NU8 funds (shielded and transparent) spent after activation. Its own legs
+          # because it needs a node that knows NU8: the zakura pin (1.10.0) does, the zebra pin
+          # (7.2.0) does not, so the zebra leg's `node_tag` pins 8.0.0-rc.1 whatever the trigger.
+          # The test sets its own `ROSE_REGTEST_NU8_HEIGHT`; the rest of the tier keeps NU8 off.
           - node: zebra
             suite: nu8
             node_tag: 8.0.0-rc.1
             tests: --test regtest_nu8_crossing
-    name: regtest (${{ matrix.node }}, ${{ matrix.suite }}, ${{ matrix.node_tag || matrix.image }})
+          - node: zakura
+            suite: nu8
+            tests: --test regtest_nu8_crossing
+    name: regtest (${{ matrix.node }}, ${{ matrix.suite }}, ${{ matrix.node_tag || matrix.image || 'pinned' }})
     steps:
       - uses: actions/checkout@v4
 

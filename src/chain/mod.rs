@@ -202,8 +202,8 @@ pub enum UnsupportedKind {
 /// The operator action line for [`UnsupportedKind::UpstreamNotUpgraded`]: the fix is on the
 /// node, not in rose. Shared by the actor's refusal and `rose chain-info`.
 pub const NODE_UPGRADE_GUIDANCE: &str = "Upgrade the node to a release that schedules it (zebra \
-     7.0.0 or zakura 1.7.0 and later for NU7) and let it re-sync past the activation height; rose \
-     will not sync a wallet against it until then.";
+     7.0.0 or zakura 1.7.0 and later for NU7; zakura 1.10.0 and later for NU8 on mainnet) and let \
+     it re-sync past the activation height; rose will not sync a wallet against it until then.";
 
 /// The network upgrades the upstream reports that this build cannot follow on `params`'s
 /// network. Two checks, one per [`UnsupportedKind`]:

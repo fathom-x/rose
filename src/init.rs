@@ -1040,7 +1040,7 @@ async fn init_zcash_wallet(
     // account-less database guaranteed above). Every startup verifies the database's account
     // against this pin, so a later database swap fails closed (see `wallet::binding`).
     let pinned_ufvk = match (&ufvk, &seed) {
-        (Some(ufvk), _) => ufvk.encode(&network),
+        (Some(ufvk), _) => ufvk.encode(&network)?,
         (None, Some(seed)) => crate::wallet::binding::seed_ufvk_encoded(
             network,
             seed,
@@ -1777,7 +1777,7 @@ pub fn export_ufvk_string(config: &AppConfig, wallet: &str) -> anyhow::Result<St
         let ufvk = account
             .ufvk()
             .ok_or_else(|| anyhow!("account has no unified full viewing key"))?;
-        Ok(ufvk.encode(&network))
+        Ok(ufvk.encode(&network)?)
     }
 }
 

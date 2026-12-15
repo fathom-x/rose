@@ -1,6 +1,6 @@
-# Example self-hosted Zcash stack:  zakura (full node, a zebra fork) -> rose.
+# Example self-hosted Zcash stack:  zebra (full node) -> rose.
 #
-# rose talks straight to the node's zebra-compatible JSON-RPC (the only backend).
+# rose talks straight to zebra's JSON-RPC (the only backend).
 #
 # Testnet by default. For mainnet, add `-f docker-compose.mainnet.yml` to each command below (it
 # swaps in the *.mainnet.* config files). The image tags are EXAMPLES - pin them to releases you
@@ -16,28 +16,27 @@
 
 services:
   zebra:
-    # The node is zakura (zakuracore/zakura), a zebra fork that serves the same JSON-RPC and reads
-    # the same config file, so rose's `zebra://` backend and `zebrad.toml` are unchanged; the
-    # service keeps the name `zebra` so `server = "zebra://zebra:18234"` still resolves. Pin to a
-    # verified release (zakura tags have no 'v' prefix). Zakura 1.10.0 is the first release that
-    # schedules NU8 on mainnet (block 3,685,000, around 17 December 2026; testnet 4,726,000), and
-    # no zebra release does yet: zebra 7.2.0 halts on mainnet after block 3,684,728 and 8.0.0-rc.1
-    # schedules NU8 on testnet only. Both networks use this pin (the mainnet override leaves the
-    # image alone). Each release halts on mainnet at its own end-of-support height (1.10.0: after
-    # block 3,728,739, around 29 December 2026), so move this pin with every release. A state
-    # directory written by zebra is not reused: the `zakura-state` volume starts a fresh sync.
-    image: zakuracore/zakura:1.10.0
+    # Pin to a verified release (zebra tags have no 'v' prefix). Zebra 8.0.0 is the first release
+    # that follows NU8 (testnet 4,726,000; mainnet 3,685,000, around 17 December 2026); a 7.x node
+    # falls off mainnet before it (7.2.0 halts after block 3,684,728). Zakura 1.10.0 or later
+    # (zakuracore/zakura) also follows NU8 and serves the same JSON-RPC. Both networks use this
+    # pin (the mainnet override leaves the image alone). Each zebra release halts on mainnet at
+    # its own end-of-support height (8.0.0: after block 3,777,123, around 12 January 2027), so
+    # move this pin with every release, and read its notes for state database migrations before
+    # an upgrade you may want to roll back.
+    image: zfnd/zebra:8.0.0
     restart: unless-stopped
-    command: ["zakurad", "--config", "/etc/zebra/zebrad.toml", "start"]
+    command: ["zebrad", "-c", "/etc/zebra/zebrad.toml", "start"]
     environment:
       # The image's entrypoint sets the state and cookie directories under the image user's home
       # unless these are given, and an environment override wins over the config file's
-      # `cache_dir`: name the mounted volume here, or the state lands outside it.
-      - ZAKURA_STATE__CACHE_DIR=/var/cache/zebra
-      - ZAKURA_RPC__COOKIE_DIR=/var/cache/zebra
+      # `cache_dir`: name the mounted volume here, or the state lands outside it and is lost
+      # with the container.
+      - ZEBRA_STATE__CACHE_DIR=/var/cache/zebra
+      - ZEBRA_RPC__COOKIE_DIR=/var/cache/zebra
     volumes:
       - ./zebrad.toml:/etc/zebra/zebrad.toml:ro
-      - zakura-state:/var/cache/zebra
+      - zebra-state:/var/cache/zebra
     expose:
       - "18234"   # JSON-RPC, reached by rose over the compose network
 
@@ -67,5 +66,5 @@ services:
       - "127.0.0.1:9233:9233"     # health: /healthz /readyz /status
 
 volumes:
-  zakura-state:
+  zebra-state:
   rose-data:

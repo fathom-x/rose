@@ -42,12 +42,14 @@ project adheres to [Semantic Versioning](https://semver.org).
   existing wallet was not measured for this change, so keep a copy of the wallet directory
   before upgrading.
 
-- **Node pins: zakura `1.9.0` -> `1.10.0`.** zakura 1.10.0 is the first node release that
-  schedules NU8 on mainnet (supported to block 3,728,739). The example compose stack
-  (`deploy/docker-compose.yml`) now runs zakura 1.10.0 instead of zebra, whose releases so far
-  either halt before the NU8 height (7.2.0, after 3,684,728) or schedule it on testnet only
-  (8.0.0-rc.1); its state lives in a new `zakura-state` volume, so the first start syncs from
-  scratch. The regtest tier runs NU8 crossing legs on zakura 1.10.0 and zebrad 8.0.0-rc.1.
+- **Node pins: zebra `7.2.0` -> `8.0.0`, zakura `1.9.0` -> `1.10.0`.** Each is the first
+  release of its project that schedules NU8 on mainnet (zebra 8.0.0 is supported to block
+  3,777,123, zakura 1.10.0 to 3,728,739); zebra 7.2.0 halts after 3,684,728, just before the
+  height. The example compose stack (`deploy/docker-compose.yml`) moves to zebra 8.0.0 and now
+  sets `ZEBRA_STATE__CACHE_DIR`/`ZEBRA_RPC__COOKIE_DIR` to the mounted `zebra-state` volume: the
+  image's entrypoint sets both by environment, which overrides the config file's `cache_dir`, so
+  the node's state had been kept outside the volume and was lost with the container. The regtest
+  tier runs NU8 crossing legs on both pins.
 
 - **Wallet crates `zakura-client-backend`/`zakura-client-sqlite` `0.1.0-rc9.3` -> `0.1.0-rc9.8`,
   and the Zakura Common crypto family `4.0` -> `5.4`.** rc9.7 is the first wallet release on

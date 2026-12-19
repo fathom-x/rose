@@ -5,7 +5,7 @@
 # signature, and its holders require the commit it was built from to be signed by a key in
 # contrib/verify-commits/ (so only a release built from a signed commit can be pinned: after
 # merging a change, dispatch this on a signed commit). Runs on a push to the integration
-# branch (`dev`, or `public/dev` where that branch is staged) that changes the crate, the
+# branch (`dev`, or `internal/dev` where that branch is staged) that changes the crate, the
 # lockfile, the build script or this file, and on dispatch; a work branch publishes no release.
 #
 #   linux-amd64   contrib/holder-tools/build.sh: a clean export of the tree in the pinned
@@ -22,7 +22,7 @@ on:
   push:
     branches:
       - dev
-      - public/dev
+      - internal/dev
     paths:
       - rose-petal/**
       - Cargo.lock

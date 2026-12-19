@@ -202,8 +202,8 @@ pub enum UnsupportedKind {
 /// The operator action line for [`UnsupportedKind::UpstreamNotUpgraded`]: the fix is on the
 /// node, not in rose. Shared by the actor's refusal and `rose chain-info`.
 pub const NODE_UPGRADE_GUIDANCE: &str = "Upgrade the node to a release that schedules it (zebra \
-     7.0.0 or zakura 1.7.0 and later for NU7) and let it re-sync past the activation height; rose \
-     will not sync a wallet against it until then.";
+     7.0.0 or zakura 1.7.0 and later for NU7; zebra 8.0.0 or zakura 1.10.0 and later for NU8) and \
+     let it re-sync past the activation height; rose will not sync a wallet against it until then.";
 
 /// The network upgrades the upstream reports that this build cannot follow on `params`'s
 /// network. Two checks, one per [`UnsupportedKind`]:
@@ -749,7 +749,7 @@ mod tests {
     /// statuses - the detector must never cry wolf on a chain this build fully understands.
     #[test]
     fn all_known_upgrades_are_supported() {
-        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu7);
+        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu8);
         for (u, status) in map.iter_mut().zip(
             [UpgradeStatus::Active, UpgradeStatus::Pending]
                 .into_iter()
@@ -826,6 +826,7 @@ mod tests {
     }
 
     const NU7: u32 = 0x7719_0ad9;
+    const NU8: u32 = 0x42e1_3092;
 
     /// The case the height check exists for: a node that has scheduled an upgrade this build
     /// knows by branch ID but has no height for. That was mainnet NU7 until the protocol crate
@@ -853,6 +854,7 @@ mod tests {
             nu6_2: h(4),
             nu6_3: h(8),
             nu7: None,
+            nu8: None,
         };
         let i = info(
             vec![
@@ -882,24 +884,37 @@ mod tests {
         assert!(got[0].active);
     }
 
-    /// The mainnet schedule zebra 7 and zakura 1.7 report - NU7 at ZIP 259's height - agrees
-    /// with this build, pending or active, so a current deployment logs nothing.
+    /// The mainnet schedule an NU8-aware node reports - NU7 at ZIP 259's height, NU8 at
+    /// 3,685,000 - agrees with this build whatever has activated, so a current deployment logs
+    /// nothing.
     #[test]
-    fn the_mainnet_nu7_schedule_agrees() {
+    fn the_mainnet_schedule_agrees() {
         assert_eq!(
             ZNetwork::Main.activation_height(NetworkUpgrade::Nu7),
             Some(BlockHeight::from_u32(3_543_405)),
         );
-        for (status, next) in [
-            (UpgradeStatus::Pending, KNOWN_NU6),
-            (UpgradeStatus::Active, NU7),
+        assert_eq!(
+            ZNetwork::Main.activation_height(NetworkUpgrade::Nu8),
+            Some(BlockHeight::from_u32(3_685_000)),
+        );
+        for (nu7_status, nu8_status, tip, next) in [
+            (
+                UpgradeStatus::Pending,
+                UpgradeStatus::Pending,
+                KNOWN_NU6,
+                KNOWN_NU6,
+            ),
+            (UpgradeStatus::Active, UpgradeStatus::Pending, NU7, NU7),
+            (UpgradeStatus::Active, UpgradeStatus::Pending, NU7, NU8),
+            (UpgradeStatus::Active, UpgradeStatus::Active, NU8, NU8),
         ] {
             let i = info(
                 vec![
                     upgrade(KNOWN_NU6, "NU6", 2_726_400, UpgradeStatus::Active),
-                    upgrade(NU7, "NU7", 3_543_405, status),
+                    upgrade(NU7, "NU7", 3_543_405, nu7_status),
+                    upgrade(NU8, "NU8", 3_685_000, nu8_status),
                 ],
-                Some(KNOWN_NU6),
+                Some(tip),
                 Some(next),
             );
             assert!(unsupported_upgrades(&i, &ZNetwork::Main).is_empty());
@@ -911,7 +926,7 @@ mod tests {
     /// report carries this build's height so an operator can see the disagreement.
     #[test]
     fn a_known_upgrade_at_a_different_height_is_reported_with_both_heights() {
-        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu7);
+        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu8);
         for u in map.iter_mut().filter(|u| u.branch_id == KNOWN_NU6) {
             u.activation_height = Some(2_726_401);
         }
@@ -945,6 +960,7 @@ mod tests {
                     UpgradeStatus::Active,
                 ),
                 upgrade(NU7, "NU7", 4_465_026, UpgradeStatus::Active),
+                upgrade(NU8, "NU8", 4_726_000, UpgradeStatus::Pending),
             ],
             Some(NU7),
             Some(NU7),
@@ -1002,12 +1018,16 @@ mod tests {
             )
         };
         let got = unsupported_upgrades(&i, &ZNetwork::Test);
-        assert_eq!(got.len(), 1, "{got:?}");
+        // NU8, which the node also lacks, rides along as the advance warning.
+        assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0].kind, UnsupportedKind::UpstreamNotUpgraded);
         assert_eq!(got[0].branch_id, NU7);
         assert_eq!(got[0].name, "NU7");
         assert_eq!(got[0].activation_height, Some(4_465_026));
         assert!(got[0].active);
+        assert_eq!(got[1].branch_id, NU8);
+        assert_eq!(got[1].kind, UnsupportedKind::UpstreamNotUpgraded);
+        assert!(!got[1].active);
     }
 
     /// The same node before activation - zebra 6.x on mainnet ahead of block 3,543,405 - is the
@@ -1024,7 +1044,7 @@ mod tests {
             )
         };
         let got = unsupported_upgrades(&i, &ZNetwork::Main);
-        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got.len(), 2, "NU7 and NU8 both: {got:?}");
         assert_eq!(got[0].kind, UnsupportedKind::UpstreamNotUpgraded);
         assert_eq!(got[0].activation_height, Some(3_543_405));
         assert!(!got[0].active, "pending until the tip reaches the height");
@@ -1033,6 +1053,38 @@ mod tests {
         // build expects NU7, which promotes the finding to active.
         let i = ServerInfo {
             tip_height: Some(3_543_404),
+            ..i
+        };
+        let got = unsupported_upgrades(&i, &ZNetwork::Main);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(got[0].active);
+        assert!(!got[1].active, "NU8 is still ahead");
+    }
+
+    /// The case this build's NU8 schedule creates on mainnet: a node that adopted NU7 but not
+    /// NU8 (zebra 7.x, zakura before the 7.0 protocol family). Warned ahead of 3,685,000, and
+    /// active from the block before it, when the node's next block is still NU7.
+    #[test]
+    fn a_node_without_nu8_is_warned_about_before_mainnet_activation() {
+        let nu7 = u32::from(BranchId::Nu7);
+        let i = ServerInfo {
+            tip_height: Some(3_676_537),
+            ..info(
+                map_through(&ZNetwork::Main, NetworkUpgrade::Nu7),
+                Some(nu7),
+                Some(nu7),
+            )
+        };
+        let got = unsupported_upgrades(&i, &ZNetwork::Main);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, UnsupportedKind::UpstreamNotUpgraded);
+        assert_eq!(got[0].branch_id, NU8);
+        assert_eq!(got[0].name, "NU8");
+        assert_eq!(got[0].activation_height, Some(3_685_000));
+        assert!(!got[0].active);
+
+        let i = ServerInfo {
+            tip_height: Some(3_684_999),
             ..i
         };
         let got = unsupported_upgrades(&i, &ZNetwork::Main);
@@ -1095,7 +1147,7 @@ mod tests {
     /// healthy current map reports nothing with the tip anywhere.
     #[test]
     fn upgrades_below_the_upstream_horizon_are_not_reported_missing() {
-        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu7);
+        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu8);
         map.retain(|u| u.name != "NU6.1");
         let i = ServerInfo {
             tip_height: Some(3_600_000),

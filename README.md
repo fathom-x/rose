@@ -62,6 +62,18 @@ The Docker images (`ghcr.io/fathom-x/rose`), the release tarballs and the `.deb`
 binaries with both engines; the image's entrypoint is `rosed` (`docker run --entrypoint rose ... init` for the
 command line). `rose example-config` prints the annotated configuration reference.
 
+**NU8 (mainnet block 3,685,000, testnet block 4,726,000; branch id `0x42e13092`).** This build
+schedules NU8 on both networks; NU8 keeps NU7's 25-second blocks, so the mainnet height falls
+around 2026-12-17. The node has to schedule it at the same height: zebra 8.0.0 or zakura 1.10.0
+and later do (the example compose stack runs zebra 8.0.0). A zebra 7.x node halts on mainnet
+before the height (7.2.0 after block 3,684,728); a node that does not schedule NU8 is warned
+about ahead of the height and refused from it (`/readyz` answers 503 `upstream_not_upgraded`). A
+rose without NU8 commits to NU7's branch id past 3,685,000, which NU8 nodes reject. From NU8 the
+wallet stack also changes two behaviours: a transaction with Sapling outputs spends only Sapling
+funds (an Orchard-funded send to a Sapling address fails rather than crossing pools), and a
+newly issued default address omits its Sapling receiver where an Orchard one is available. The
+wallet database migrates forward on first start, as for NU7.
+
 ## License
 
 Dual-licensed under Apache-2.0 or MIT.

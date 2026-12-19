@@ -36,11 +36,11 @@ on:
   workflow_dispatch:
     inputs:
       zebra-image:
-        description: "zfnd/zebra image tag to test against (e.g. 7.2.0, latest)"
+        description: "zfnd/zebra image tag to test against (e.g. 8.0.0, latest)"
         required: false
         default: ""
       zakura-image:
-        description: "zakuracore/zakura image tag to test against (e.g. 1.9.0, latest)"
+        description: "zakuracore/zakura image tag to test against (e.g. 1.10.0, latest)"
         required: false
         default: ""
       stress:
@@ -95,8 +95,8 @@ on:
 # drives the node purely over JSON-RPC, so nothing else needs to move in lockstep).
 #
 # Both pins follow NU7 on mainnet (zebra 7.0.0 and zakura 1.7.0 are the releases that scheduled
-# it) and are each project's current release: zebra 7.2.0 and zakura 1.9.0, which carry the
-# security fixes since. Both releases halt on mainnet at a fixed end-of-support height, so the
+# it), and both current pins, zebra 8.0.0 and zakura 1.10.0, are the first releases of each that
+# schedule NU8 on mainnet (3,685,000) as well. Both releases halt on mainnet at a fixed end-of-support height, so the
 # pins move with every release; a regtest node never halts. The harness drives either over
 # JSON-RPC alone. Zakura's default build (from 1.8.8) leaves out Sprout verification (the
 # `sprout` cargo feature), which a regtest chain never needs: it has no JoinSplits. The regtest chain activates NU7 too (REGTEST_NU7_HEIGHT below), so every PR runs against
@@ -108,8 +108,8 @@ on:
 # second line of defence.) NB `ZEBRAD_*`/`ZAKURAD_*` (with the trailing D) are safe - the prefix
 # match requires the underscore right after `ZEBRA`/`ZAKURA`.
 env:
-  ZEBRAD_IMAGE_PINNED: "7.2.0"
-  ZAKURAD_IMAGE_PINNED: "1.9.0"
+  ZEBRAD_IMAGE_PINNED: "8.0.0"
+  ZAKURAD_IMAGE_PINNED: "1.10.0"
   # The regtest NU7 activation height: above NU6.3's 8 and a multiple of 3, as ZIP 259 requires
   # of every NU7 activation height. Passed to each step that starts a regtest stack as
   # ROSE_REGTEST_NU7_HEIGHT, and part of the chain-snapshot cache key. Named without the `ROSE_`
@@ -226,7 +226,17 @@ jobs:
             # little; drop it back if the per-binary timing table shows binaries starved rather
             # than slots idle.
             jobs: 8
-    name: regtest (${{ matrix.node }}, ${{ matrix.suite }}, ${{ matrix.image }})
+          # NU8: pre-NU8 funds (shielded and transparent) spent after activation. Its own legs
+          # because the pinned funder predates NU8, so the rest of the tier keeps NU8 off; the
+          # test sets its own `ROSE_REGTEST_NU8_HEIGHT`. A leg may pin its node image with
+          # `node_tag`, whatever the trigger; both pins know NU8 now, so neither does.
+          - node: zebra
+            suite: nu8
+            tests: --test regtest_nu8_crossing
+          - node: zakura
+            suite: nu8
+            tests: --test regtest_nu8_crossing
+    name: regtest (${{ matrix.node }}, ${{ matrix.suite }}, ${{ matrix.node_tag || matrix.image || 'pinned' }})
     steps:
       - uses: actions/checkout@v4
 
@@ -284,6 +294,7 @@ jobs:
               esac
               ;;
           esac
+          if [ -n "${{ matrix.node_tag }}" ]; then tag="${{ matrix.node_tag }}"; fi
           echo "Testing rose against $repo:$tag (node=${{ matrix.node }})"
           echo "NODE_IMAGE=$repo:$tag" >> "$GITHUB_ENV"
           echo "NODE_BIN_NAME=$binname" >> "$GITHUB_ENV"
@@ -405,7 +416,8 @@ jobs:
           needed=false
           for t in $LEG_TESTS; do
             [ "$t" = "--test" ] && continue
-            if grep -q 'start_funded_chain' "regtest-harness/tests/$t.rs" 2>/dev/null; then
+            # `start_funded_chain(` exactly: the `_live`/`_live_at` variants never restore one.
+            if grep -q 'start_funded_chain(' "regtest-harness/tests/$t.rs" 2>/dev/null; then
               needed=true
               echo "$t calls start_funded_chain -> this leg needs the snapshot"
               break
@@ -472,7 +484,7 @@ jobs:
           ROSE_STRESS_NOTE_COUNT: ${{ inputs.stress-note-count }}
           # The shielded-coinbase e2e needs a zebrad whose block template builds valid shielded
           # coinbase (zebra >= 6.0.0; 5.0.0's Orchard coinbase proof fails its own validation),
-          # and self-skips otherwise. The pinned image (7.2.0) and `latest` both have the
+          # and self-skips otherwise. The pinned image (8.0.0) and `latest` both have the
           # capability, so a skip is a failure everywhere except a manual dispatch that names a
           # custom (possibly older) image - guards against the test silently never running. Both
           # node legs run the coinbase suite, and zakura inherits zebra's template code, so the

@@ -22,6 +22,35 @@ project adheres to [Semantic Versioning](https://semver.org).
 
 ### Compatibility
 
+- **NU8: the Zakura Common crypto family `5.4` -> `7.0.0-rc.1`, and the wallet crates
+  `zakura-client-backend`/`zakura-client-sqlite` `0.1.0-rc9.8` -> `0.2.0-rc.1`
+  (`zakura-pczt` `0.1.0-rc9.1` -> `0.2.0-rc.1`, `zakura-zcash-script` `0.0.1` ->
+  `0.0.4-rc.1`).** 7.0 is the first family that schedules NU8 (branch id `0x42e13092`):
+  mainnet 3,685,000, testnet 4,726,000. Without it rose keeps committing to the NU7 branch id
+  past activation and upgraded nodes reject every send. Both lines are release candidates;
+  nothing stable carries NU8 yet. `getnetworkinfo.protocolversion` reports NU8's numbers
+  (ZIP 280: 170210 mainnet, 170200 testnet) and `getblockchaininfo.upgrades` lists NU8. A
+  node that does not schedule NU8 at the same height is warned about ahead of it and refused
+  from it; `zebra-chain` 19.0.0 (zebrad 8.0.0-rc.1) schedules it on testnet only. Regtest
+  takes an NU8 height from `ROSE_REGTEST_NU8_HEIGHT` (needs `ROSE_REGTEST_NU7_HEIGHT` below
+  it; unset keeps the chain at NU7). Viewing keys and addresses encode exactly as before
+  (ZIP 316 Revision 0 is still preferred), so `keys.toml` pins keep matching. From NU8 the
+  wallet stack spends only Sapling funds into Sapling outputs and leaves Sapling out of newly
+  issued default addresses where an Orchard receiver is available. The wallet database
+  takes the 0.2 line's migrations (its post-quantum transparent tables, which rose does not
+  use) on first start and does not open under an older release again; the migration of an
+  existing wallet was not measured for this change, so keep a copy of the wallet directory
+  before upgrading.
+
+- **Node pins: zebra `7.2.0` -> `8.0.0`, zakura `1.9.0` -> `1.10.0`.** Each is the first
+  release of its project that schedules NU8 on mainnet (zebra 8.0.0 is supported to block
+  3,777,123, zakura 1.10.0 to 3,728,739); zebra 7.2.0 halts after 3,684,728, just before the
+  height. The example compose stack (`deploy/docker-compose.yml`) moves to zebra 8.0.0 and now
+  sets `ZEBRA_STATE__CACHE_DIR`/`ZEBRA_RPC__COOKIE_DIR` to the mounted `zebra-state` volume: the
+  image's entrypoint sets both by environment, which overrides the config file's `cache_dir`, so
+  the node's state had been kept outside the volume and was lost with the container. The regtest
+  tier runs NU8 crossing legs on both pins.
+
 - **Wallet crates `zakura-client-backend`/`zakura-client-sqlite` `0.1.0-rc9.3` -> `0.1.0-rc9.8`,
   and the Zakura Common crypto family `4.0` -> `5.4`.** rc9.7 is the first wallet release on
   the 5.x family and requires `^5.4.0`, so the two move together; rc9.8 republishes it with a

@@ -7,6 +7,27 @@ project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Added
+
+- **A Bitcoin fleet (`[fleet.bitcoin]`, EXPERIMENTAL, off by default).** Up to a couple hundred
+  watch-only Bitcoin wallets, each a BIP 84 account xpub plus a birthday in a manifest under
+  `<datadir>/fleet/btc/wallets.d/`, served by one actor over one upstream connection and one
+  database (`<datadir>/fleet/btc/bdk/`). Each block is fetched once and applied to every
+  member; the database and each member's in-memory chain are thinned so neither grows with
+  every block. `createwallet` takes an `"xpub"` (with `"birthday"`, optionally `"lookahead"`
+  and `"initial_scan"`) in its options to add a member at runtime, and `loadwallet`,
+  `unloadwallet` and `listwalletdir` serve Bitcoin members beside the Zcash fleet's (the
+  typed client's `create_bitcoin_wallet`). Removing a
+  member is deleting its manifest and restarting. `[fleet.bitcoin] server` names the fleet's
+  bitcoind, or the kyoto light client: one client built with every member's wallet, matching
+  filters against all of their scripts, with 0-conf payments from the `[mempool]` feed. Over
+  kyoto, fee estimates come from the peers alone and members do not relay
+  `sendrawtransaction`. `[fleet.bitcoin]
+  max_members` (default 200) caps the member count. A member added with a birthday far below
+  the others' tip makes every member report syncing until the scan from it reaches the tip.
+- **`waitforsync` on Bitcoin wallets**, with the Zcash response shape: `synced` once the
+  wallet is at its upstream's tip.
+
 ## [0.13.0] - 2026-12-15
 
 **Zcash NU8.** Mainnet activates NU8 at block 3,685,000 (about 2026-12-17 03:15 UTC); a rose
@@ -145,24 +166,6 @@ every block, and memo backfill on large Zcash wallets is much faster.
 
 ### Added
 
-- **A Bitcoin fleet (`[fleet.bitcoin]`, EXPERIMENTAL, off by default).** Up to a couple hundred
-  watch-only Bitcoin wallets, each a BIP 84 account xpub plus a birthday in a manifest under
-  `<datadir>/fleet/btc/wallets.d/`, served by one actor over one upstream connection and one
-  database (`<datadir>/fleet/btc/bdk/`). Each block is fetched once and applied to every
-  member; the database and each member's in-memory chain are thinned so neither grows with
-  every block. `createwallet` takes an `"xpub"` (with `"birthday"`, optionally `"lookahead"`
-  and `"initial_scan"`) in its options to add a member at runtime, and `loadwallet`,
-  `unloadwallet` and `listwalletdir` serve Bitcoin members beside the Zcash fleet's (the
-  typed client's `create_bitcoin_wallet`). Removing a
-  member is deleting its manifest and restarting. `[fleet.bitcoin] server` names the fleet's
-  bitcoind, or the kyoto light client: one client built with every member's wallet, matching
-  filters against all of their scripts, with 0-conf payments from the `[mempool]` feed. Over
-  kyoto, fee estimates come from the peers alone and members do not relay
-  `sendrawtransaction`. `[fleet.bitcoin]
-  max_members` (default 200) caps the member count. A member added with a birthday far below
-  the others' tip makes every member report syncing until the scan from it reaches the tip.
-- **`waitforsync` on Bitcoin wallets**, with the Zcash response shape: `synced` once the
-  wallet is at its upstream's tip.
 - **`/status` breaks a drain pass down further.** `enhance_totals` gains `parse_ms` (the parse of
   fetched transactions, previously billed to `upstream_ms`), `requests_db_ms` (of `requests_ms`, the
   wallet read alone), `pass_tail_ms` (the pending-set filter, backlog summary and publish after a

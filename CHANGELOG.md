@@ -7,6 +7,14 @@ project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-19
+
+**A Bitcoin fleet.** One daemon can now serve up to a couple hundred watch-only Bitcoin
+wallets (`[fleet.bitcoin]`, EXPERIMENTAL and off by default) over one bitcoind or kyoto
+connection and one database, each wallet a BIP 84 account xpub and a birthday in a manifest,
+added at runtime with `createwallet`. Bitcoin wallets also answer `waitforsync`. Nothing changes
+for a configuration that leaves `[fleet.bitcoin]` out, and there is no database migration.
+
 ### Added
 
 - **A Bitcoin fleet (`[fleet.bitcoin]`, EXPERIMENTAL, off by default).** Up to a couple hundred
@@ -1623,6 +1631,7 @@ Zcash, backed entirely by librustzcash and running as a light client.
 ### Security
 - Pre-release audit hardening; refuse to start on mainnet with the placeholder RPC password; enforce a 12-character passphrase minimum.
 
+[0.14.0]: https://github.com/fathom-x/rose/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/fathom-x/rose/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/fathom-x/rose/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/fathom-x/rose/compare/v0.10.0...v0.11.0

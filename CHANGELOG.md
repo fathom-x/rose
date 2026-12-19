@@ -7,6 +7,18 @@ project adheres to [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-15
+
+**Zcash NU8.** Mainnet activates NU8 at block 3,685,000 (about 2026-12-17 03:15 UTC); a rose
+older than this release keeps building transactions for the NU7 branch past that height, and
+upgraded nodes reject every one. **Upgrade rose and the node together before the height:**
+zebra 8.0.0 or zakura 1.10.0, the first release of each that schedules NU8 on mainnet. The
+Zcash stack moves to the Zakura Common 7.0 release candidates, whose wallet database
+migrations are one-way: keep a copy of the wallet directory before upgrading (see
+Compatibility). Also in this release: a Bitcoin wallet stops rebroadcasting payments it only
+received (an address-to-IP link), the kyoto light client stops re-deriving its script set on
+every block, and memo backfill on large Zcash wallets is much faster.
+
 ### Security
 
 - **A Bitcoin wallet no longer rebroadcasts payments it only received.** The rebroadcast
@@ -31,7 +43,7 @@ project adheres to [Semantic Versioning](https://semver.org).
   nothing stable carries NU8 yet. `getnetworkinfo.protocolversion` reports NU8's numbers
   (ZIP 280: 170210 mainnet, 170200 testnet) and `getblockchaininfo.upgrades` lists NU8. A
   node that does not schedule NU8 at the same height is warned about ahead of it and refused
-  from it; `zebra-chain` 19.0.0 (zebrad 8.0.0-rc.1) schedules it on testnet only. Regtest
+  from it; zebra before 8.0.0 (8.0.0-rc.1 included) schedules it on testnet only. Regtest
   takes an NU8 height from `ROSE_REGTEST_NU8_HEIGHT` (needs `ROSE_REGTEST_NU7_HEIGHT` below
   it; unset keeps the chain at NU7). Viewing keys and addresses encode exactly as before
   (ZIP 316 Revision 0 is still preferred), so `keys.toml` pins keep matching. From NU8 the
@@ -1608,6 +1620,9 @@ Zcash, backed entirely by librustzcash and running as a light client.
 ### Security
 - Pre-release audit hardening; refuse to start on mainnet with the placeholder RPC password; enforce a 12-character passphrase minimum.
 
+[0.13.0]: https://github.com/fathom-x/rose/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/fathom-x/rose/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/fathom-x/rose/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/fathom-x/rose/releases/tag/v0.10.0
 [0.9.0-rc2]: https://github.com/zecrocks/zecd/compare/v0.9.0-rc1...v0.9.0-rc2
 [0.9.0-rc1]: https://github.com/zecrocks/zecd/compare/v0.8.1...v0.9.0-rc1

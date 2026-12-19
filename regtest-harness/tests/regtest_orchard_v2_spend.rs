@@ -16,6 +16,10 @@
 //!
 //! Its own binary because it sets `ROSE_REGTEST_NU63_HEIGHT` for the whole process: rose and the
 //! funder inherit it, and it must match the node's height.
+//!
+//! The funder has to shield into Orchard before NU6.3, which no release on the Zakura 3.0+ stack
+//! can do, so this binary funds from a pre-NU6.3 release: `$ROSE_LEGACY_FUNDER_BIN` (CI extracts
+//! it from `ROSE_LEGACY_FUNDER_IMAGE`), which it puts in `ROSE_FUNDER_BIN` for the process.
 use std::time::{Duration, Instant};
 
 use rose_regtest_harness::{
@@ -58,6 +62,10 @@ async fn regtest_legacy_orchard_note_spends_after_nu6_3() {
     // chain leaves it off, and the node config, rose and the funder all read the same unset
     // variable.
     std::env::remove_var("ROSE_REGTEST_NU7_HEIGHT");
+    // The funder must build Orchard bundles before NU6.3 (see the module doc).
+    if let Some(legacy) = std::env::var_os("ROSE_LEGACY_FUNDER_BIN") {
+        std::env::set_var("ROSE_FUNDER_BIN", legacy);
+    }
 
     let (zebrad, funder) = start_funded_chain_live_at(&zebrad_bin, NU6_3_HEIGHT)
         .await

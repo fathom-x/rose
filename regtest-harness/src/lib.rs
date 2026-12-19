@@ -15,7 +15,7 @@
 //! Binaries are supplied by the caller via `$ZEBRAD_BIN` / `$LIGHTWALLETD_BIN` (see
 //! [`resolve_bin`]); in CI zebrad is extracted from the official `zfnd/zebra` image and
 //! lightwalletd is built from a release tag. `rose` itself is the built release binary; the
-//! funder's `rose` comes from `$ROSE_FUNDER_BIN` (see [`funder_bin`]).
+//! funder's `rosed` comes from `$ROSE_FUNDER_BIN` (see [`funder_bin`]).
 
 pub mod btc;
 
@@ -1124,10 +1124,12 @@ const SHIELD_UTXO_LIMIT: u32 = 10;
 /// Upper bound on the blocks [`Funder::wait_until_mined`] will mine waiting for a transaction.
 const MINE_UNTIL_CONFIRMED_BLOCKS: u32 = 20;
 
-/// The binaries that play the **funder**: `$ROSE_FUNDER_BIN` when set (CI extracts it from a
-/// digest-pinned `ghcr.io/zecrocks/zecd` release image, a release from before the `zecd` ->
-/// `rose` rename, whose one binary serves and administers alike), else the built pair - the
-/// `rosed` daemon and the `rose` command line.
+/// The binaries that play the **funder**: `$ROSE_FUNDER_BIN` when set, with the `rose` beside it
+/// for `init` and `config check` (CI extracts both from a digest-pinned `ghcr.io/fathom-x/rose`
+/// release image), else the built pair - the `rosed` daemon and the `rose` command line. With no
+/// `rose` beside it, the one binary does both: a release from before the `zecd` -> `rose` rename
+/// (`$ROSE_LEGACY_FUNDER_BIN`, which `regtest_orchard_v2_spend` funds from) serves and
+/// administers alike.
 ///
 /// Running a *released* daemon as the funder keeps the two sides of every funded test independent: a
 /// regression on this branch cannot mask itself by being present in both the wallet under test and
@@ -1145,10 +1147,15 @@ pub struct FunderBins {
 
 pub fn funder_bin() -> FunderBins {
     match resolve_bin("ROSE_FUNDER_BIN") {
-        Some(pinned) => FunderBins {
-            daemon: pinned.clone(),
-            cli: pinned,
-        },
+        Some(daemon) => {
+            let sibling = daemon.with_file_name("rose");
+            let cli = if sibling.is_file() {
+                sibling
+            } else {
+                daemon.clone()
+            };
+            FunderBins { daemon, cli }
+        }
         None => FunderBins {
             daemon: rosed_bin(),
             cli: rose_bin(),
@@ -1929,8 +1936,8 @@ struct FunderConfig {
 }
 
 /// Write the funder's config: `rose.toml`, plus a copy under [`FUNDER_LEGACY_CONF_FILE`] for a
-/// pinned funder release from before the rename. The built binary reads the former, the pinned
-/// one the latter; writing both keeps the local fallback and CI's pin on one code path.
+/// funder release from before the rename. A `rosed` reads the former, the legacy funder the
+/// latter; writing both keeps every funder on one code path.
 ///
 /// Deliberately **not** [`write_rose_toml`]: that writer tracks the config surface of the branch
 /// under test, and rose rejects unknown config keys - so a knob added on this branch would break a
@@ -1999,11 +2006,12 @@ untrusted_confirmations = 1
 
 /// The config file name a funder release from before the `zecd` -> `rose` rename looks up in
 /// its datadir, and the environment variables it reads the regtest NU6.3 and NU7 heights
-/// from. CI's pinned funder (see [`funder_bin`]) is such a release, so [`write_funder_toml`]
-/// also writes the old name and [`funder_command`] maps the harness's own
-/// `ROSE_REGTEST_NU63_HEIGHT`/`ROSE_REGTEST_NU7_HEIGHT` onto the old variables, so the two
-/// sides keep agreeing by construction. All of it goes away once `ROSE_FUNDER_IMAGE` is bumped
-/// to a `rose` release.
+/// from. The legacy funder `regtest_orchard_v2_spend` runs (`$ROSE_LEGACY_FUNDER_BIN`, see
+/// [`funder_bin`]) is such a release, so [`write_funder_toml`] also writes the old name and
+/// [`funder_command`] maps the harness's own `ROSE_REGTEST_NU63_HEIGHT`/`ROSE_REGTEST_NU7_HEIGHT`
+/// onto the old variables, so the two sides keep agreeing by construction. A `rosed` funder
+/// ignores both. All of it goes once no test needs a funder that can build an Orchard bundle
+/// before NU6.3.
 const FUNDER_LEGACY_CONF_FILE: &str = "zecd.toml";
 const FUNDER_LEGACY_NU63_HEIGHT_ENV: &str = "ZECD_REGTEST_NU63_HEIGHT";
 const FUNDER_LEGACY_NU7_HEIGHT_ENV: &str = "ZECD_REGTEST_NU7_HEIGHT";

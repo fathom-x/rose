@@ -21,10 +21,9 @@
 //! Last, the same Orchard-to-Sapling send as before activation is refused: from NU8 a transaction
 //! with Sapling outputs may spend only Sapling funds, and the sender holds none.
 //!
-//! The pinned funder predates NU8, so it is used only before activation; after it, nothing here
-//! asks it for anything. Its own binary because it sets `ROSE_REGTEST_NU8_HEIGHT` for the whole
-//! process (rose reads it at startup, and the node config is written from it), and because it
-//! needs a node that knows NU8 (zebrad >= 8.0.0-rc.0): `regtest.yml` runs it in its own job.
+//! Its own binary because it sets `ROSE_REGTEST_NU8_HEIGHT` for the whole process (rose and the
+//! funder read it at startup, and the node config is written from it); every other binary keeps
+//! the chain at NU7. It needs a node that knows NU8 (zebrad >= 8.0.0-rc.0).
 use std::time::{Duration, Instant};
 
 use rose_regtest_harness::{

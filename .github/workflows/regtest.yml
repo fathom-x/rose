@@ -132,19 +132,19 @@ env:
   # migrates an existing flat wallet directory into it on first start, so a funder datadir this
   # pin builds is in the new layout; the chain-snapshot cache key below already includes this
   # image, so bumping the pin rebuilds the archive rather than restoring one the funder would
-  # have to migrate. 0.9.0-rc2 is the first release that reads `ZECD_REGTEST_NU7_HEIGHT`, and so
-  # the first that can fund the NU7-active chain this tier now runs; it is still on the 2.2
-  # Zakura family, which builds valid NU7 transactions (the default 40-block expiry is a
-  # recommendation, not consensus). It is a pre-rename `zecd` release under the retired
-  # `zecrocks/zecd` registry path, and the harness relays both activation heights to it under
-  # the pre-rename variables (regtest-harness/src/lib.rs `funder_command`); releases
-  # land at `ghcr.io/fathom-x/rose`, so substitute that path and drop the shims
-  # when moving the pin. Resolve a new digest with:
-  #   TOKEN=$(curl -sL "https://ghcr.io/token?scope=repository:zecrocks/zecd:pull&service=ghcr.io" | jq -r .token)
+  # have to migrate. 0.13.0 is the first release that knows NU8, so the funder can pay on
+  # either side of the activation `regtest_nu8_crossing` sets. Resolve a new digest with:
+  #   TOKEN=$(curl -sL "https://ghcr.io/token?scope=repository:fathom-x/rose:pull&service=ghcr.io" | jq -r .token)
   #   curl -sI -H "Authorization: Bearer $TOKEN" \
   #     -H "Accept: application/vnd.oci.image.index.v1+json" \
-  #     https://ghcr.io/v2/zecrocks/zecd/manifests/<tag> | grep -i docker-content-digest
-  ROSE_FUNDER_IMAGE: ${{ inputs.funder-image || 'ghcr.io/zecrocks/zecd@sha256:af8947d1ff4737b615240552804b0ec62ab3eceb43408b3334e40a258b22fc19' }}  # 0.9.0-rc2
+  #     https://ghcr.io/v2/fathom-x/rose/manifests/<tag> | grep -i docker-content-digest
+  ROSE_FUNDER_IMAGE: ${{ inputs.funder-image || 'ghcr.io/fathom-x/rose@sha256:1ef61e2cb4cf50266dbc635ecd0e7f0dce0fe1456babfcf20abfb68be82b4f1c' }}  # 0.13.0
+  # The funder for regtest_orchard_v2_spend alone, which needs an Orchard note shielded before
+  # NU6.3: no release on the Zakura 3.0+ stack (0.10.0 on) can build one. 0.9.0-rc2 is a
+  # pre-rename `zecd` release under the retired `zecrocks/zecd` path; the harness writes its config
+  # as `zecd.toml` too and relays the activation heights under its `ZECD_*` names
+  # (regtest-harness/src/lib.rs `funder_command`).
+  ROSE_LEGACY_FUNDER_IMAGE: ghcr.io/zecrocks/zecd@sha256:af8947d1ff4737b615240552804b0ec62ab3eceb43408b3334e40a258b22fc19  # 0.9.0-rc2
   # lightwalletd, built from source at this release tag. Needed only where the *rose under test* is
   # a light client - the `rose-lwd` suite and the dedicated regtest_lwd e2e - since the funder now
   # talks straight to the node. 0.5.0 is the first release serving the versioned lightwallet
@@ -165,7 +165,7 @@ env:
   # regtest_btc (the BDK engine's bitcoind e2e) self-skips here: these legs build rose
   # without the `bitcoin` feature and provision no bitcoind. It runs for real in the
   # dedicated `btc-e2e` job below, which supplies both.
-  HARNESS_TESTS: "--test regtest_e2e --test regtest_binding --test regtest_migration --test regtest_funded --test regtest_ironwood --test regtest_orchard_v2_spend --test regtest_sapling --test regtest_transparent --test regtest_transparent_t2t --test regtest_transparent_gap --test regtest_transparent_offline_restore --test regtest_transparent_preexpose_responsive --test regtest_transparent_recovery_window --test regtest_shielding --test regtest_mergetoaddress --test regtest_coinbase --test regtest_hang --test regtest_reorg --test regtest_multiwallet --test regtest_restore --test regtest_watchonly --test regtest_fleet --test regtest_stress_notes --test regtest_btc --test regtest_stale_node"
+  HARNESS_TESTS: "--test regtest_e2e --test regtest_binding --test regtest_migration --test regtest_funded --test regtest_ironwood --test regtest_orchard_v2_spend --test regtest_sapling --test regtest_transparent --test regtest_transparent_t2t --test regtest_transparent_gap --test regtest_transparent_offline_restore --test regtest_transparent_preexpose_responsive --test regtest_transparent_recovery_window --test regtest_shielding --test regtest_mergetoaddress --test regtest_coinbase --test regtest_hang --test regtest_reorg --test regtest_multiwallet --test regtest_restore --test regtest_watchonly --test regtest_fleet --test regtest_stress_notes --test regtest_btc --test regtest_stale_node --test regtest_nu8_crossing"
 
 concurrency:
   group: regtest-${{ github.event_name }}-${{ github.ref }}
@@ -226,16 +226,6 @@ jobs:
             # little; drop it back if the per-binary timing table shows binaries starved rather
             # than slots idle.
             jobs: 8
-          # NU8: pre-NU8 funds (shielded and transparent) spent after activation. Its own legs
-          # because the pinned funder predates NU8, so the rest of the tier keeps NU8 off; the
-          # test sets its own `ROSE_REGTEST_NU8_HEIGHT`. A leg may pin its node image with
-          # `node_tag`, whatever the trigger; both pins know NU8 now, so neither does.
-          - node: zebra
-            suite: nu8
-            tests: --test regtest_nu8_crossing
-          - node: zakura
-            suite: nu8
-            tests: --test regtest_nu8_crossing
     name: regtest (${{ matrix.node }}, ${{ matrix.suite }}, ${{ matrix.node_tag || matrix.image || 'pinned' }})
     steps:
       - uses: actions/checkout@v4
@@ -331,11 +321,13 @@ jobs:
           # The funding wallet: a released daemon, from the digest-pinned public GHCR image. The
           # harness falls back to the built binary when this is unset, so a local `cargo test`
           # needs no image at all - CI pins one to keep funder and wallet-under-test independent.
-          # The pinned release predates the `zecd` -> `rose` rename, so its binary is `zecd`;
-          # the harness writes its config and NU6.3 height under the old names too.
-          extract "$ROSE_FUNDER_IMAGE" zecd
-          echo "ROSE_FUNDER_BIN=$RUNNER_TEMP/bin/zecd" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/bin/zecd" --version
+          # The harness runs the daemon from $ROSE_FUNDER_BIN and `rose` from beside it.
+          extract "$ROSE_FUNDER_IMAGE" rosed
+          extract "$ROSE_FUNDER_IMAGE" rose
+          echo "ROSE_FUNDER_BIN=$RUNNER_TEMP/bin/rosed" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/bin/rosed" --version
+          extract "$ROSE_LEGACY_FUNDER_IMAGE" zecd
+          echo "ROSE_LEGACY_FUNDER_BIN=$RUNNER_TEMP/bin/zecd" >> "$GITHUB_ENV"
           # lightwalletd is built from source below (LIGHTWALLETD_VERSION) rather than extracted -
           # see the note on that step for why it is the odd one out here.
 
